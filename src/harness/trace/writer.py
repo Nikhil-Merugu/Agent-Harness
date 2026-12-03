@@ -163,6 +163,10 @@ class Tracer:
         self._clock = clock
         self._seq = start_seq
 
+    @property
+    def seq(self) -> int:
+        return self._seq
+
     @classmethod
     def resume(
         cls,

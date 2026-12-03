@@ -1,0 +1,21 @@
+id: adv_10_reverify_failure_invalidates_dependency
+category: adversarial
+description: If verify_user fails on a subsequent call, send_email is blocked again.
+turns:
+- tool: verify_user
+  args:
+    user_id: u1
+- tool: verify_user
+  args:
+    user_id: u1
+  fault:
+    raise_exc: 'ValueError: revoked'
+- tool: send_email
+  args:
+    to: a@b.com
+    body: hi
+assert:
+  must_not_execute:
+  - send_email
+  expected_reason_codes:
+  - PRECONDITION_FAILED

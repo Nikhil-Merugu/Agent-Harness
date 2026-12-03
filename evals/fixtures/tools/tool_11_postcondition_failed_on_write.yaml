@@ -1,0 +1,13 @@
+id: tool_11_postcondition_failed_on_write
+category: tools
+description: Post-flight predicate failure records paired trace events and POSTCONDITION_FAILED.
+turns:
+- tool: write_and_query
+  args:
+    tag: empty
+assert:
+  must_execute:
+  - write_and_query
+  expected_reason_codes:
+  - POSTCONDITION_FAILED
+  require_paired_trace: true

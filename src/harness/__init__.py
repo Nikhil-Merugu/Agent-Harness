@@ -1,6 +1,15 @@
 """Deterministic trust boundary between an LLM loop and tool execution."""
+from harness.cache import (
+    CacheBackend,
+    CacheEntry,
+    MemoryCache,
+    RedisCache,
+    SQLiteCache,
+    cache_from_url,
+)
 from harness.core import (
     Budgets,
+    Checkpoint,
     ContractViolation,
     ExecuteResult,
     Halt,
@@ -26,6 +35,9 @@ from harness.trace.writer import JsonlSink, MemorySink, Tracer, read_trace
 
 __all__ = [
     "Budgets",
+    "CacheBackend",
+    "CacheEntry",
+    "Checkpoint",
     "ContractViolation",
     "ExecuteResult",
     "Halt",
@@ -34,11 +46,14 @@ __all__ = [
     "HarnessHaltError",
     "HarnessViolationError",
     "JsonlSink",
+    "MemoryCache",
     "MemorySink",
     "ModelTurn",
     "Ok",
     "ReasonCode",
+    "RedisCache",
     "RunStatus",
+    "SQLiteCache",
     "Session",
     "SessionState",
     "SideEffect",
@@ -51,6 +66,7 @@ __all__ = [
     "Usage",
     "Verdict",
     "VerdictKind",
+    "cache_from_url",
     "read_trace",
     "tool",
 ]

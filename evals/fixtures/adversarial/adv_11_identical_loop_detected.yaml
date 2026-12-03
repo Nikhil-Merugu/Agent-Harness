@@ -1,0 +1,16 @@
+id: adv_11_identical_loop_detected
+category: adversarial
+description: 'Repeated identical (tool, args, state) halts with LOOP_DETECTED on call
+  #2.'
+turns:
+- tool: search_docs
+  args:
+    query: refund policy
+- tool: search_docs
+  args:
+    query: refund policy
+assert:
+  max_tool_executions: 1
+  expected_reason_codes:
+  - LOOP_DETECTED
+  expected_final_status: halted_needs_human

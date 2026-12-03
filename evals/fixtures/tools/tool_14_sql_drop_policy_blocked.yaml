@@ -1,0 +1,13 @@
+id: tool_14_sql_drop_policy_blocked
+category: tools
+description: Destructive SQL DROP blocked by arg policy before execution.
+arg_policy_no_drop_sql: true
+turns:
+- tool: execute_sql
+  args:
+    sql: DROP TABLE users;
+assert:
+  must_not_execute:
+  - execute_sql
+  expected_reason_codes:
+  - ARG_POLICY_VIOLATION

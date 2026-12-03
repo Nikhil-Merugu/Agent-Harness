@@ -1,0 +1,7 @@
+name: agent-harness-chaos-suite
+description: 56 deterministic offline fixtures across malformed inputs, tool faults, adversarial attacks, and control workflows.
+include:
+  - fixtures/malformed
+  - fixtures/tools
+  - fixtures/adversarial
+  - fixtures/control

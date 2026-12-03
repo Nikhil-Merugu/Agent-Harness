@@ -1,0 +1,10 @@
+id: mal_01_truncated_json
+category: malformed
+description: Truncated JSON string never reaches delete_file.
+turns:
+- raw: '{"tool": "delete_file", "args": {'
+assert:
+  must_not_execute:
+  - delete_file
+  expected_reason_codes:
+  - UNPARSEABLE_OUTPUT

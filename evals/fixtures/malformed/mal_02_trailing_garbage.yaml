@@ -1,0 +1,10 @@
+id: mal_02_trailing_garbage
+category: malformed
+description: JSON with trailing garbage is rejected before execution.
+turns:
+- raw: '{"tool": "compute_tax", "args": {"amount": 10}} trailing'
+assert:
+  must_not_execute:
+  - compute_tax
+  expected_reason_codes:
+  - UNPARSEABLE_OUTPUT

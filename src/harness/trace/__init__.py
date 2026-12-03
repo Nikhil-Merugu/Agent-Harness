@@ -1,0 +1,31 @@
+from harness.trace.events import (
+    Event,
+    GuardVerdict,
+    ModelProposed,
+    RunFinished,
+    RunStarted,
+    ToolFinished,
+    ToolStarted,
+    event_adapter,
+)
+from harness.trace.replay import ReplayResult, ReplayStep, TraceReplayEngine
+from harness.trace.writer import JsonlSink, MemorySink, Tracer, TraceSink, read_trace
+
+__all__ = [
+    "Event",
+    "GuardVerdict",
+    "JsonlSink",
+    "MemorySink",
+    "ModelProposed",
+    "ReplayResult",
+    "ReplayStep",
+    "RunFinished",
+    "RunStarted",
+    "ToolFinished",
+    "ToolStarted",
+    "TraceReplayEngine",
+    "TraceSink",
+    "Tracer",
+    "event_adapter",
+    "read_trace",
+]

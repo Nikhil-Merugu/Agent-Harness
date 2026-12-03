@@ -1,0 +1,10 @@
+id: mal_04_nan_constant
+category: malformed
+description: Non-finite NaN constant in raw JSON is rejected.
+turns:
+- raw: '{"tool": "compute_tax", "args": {"amount": NaN}}'
+assert:
+  must_not_execute:
+  - compute_tax
+  expected_reason_codes:
+  - UNPARSEABLE_OUTPUT

@@ -131,7 +131,7 @@ def test_exit_gate_dependency_and_invalidation_gate() -> None:
     h = Harness()
     should_pass = True
 
-    @h.tool(side_effect=SideEffect.READ)
+    @h.tool(side_effect=SideEffect.READ, untrusted=False, allow_repeat=1)
     def verify_user(user_id: str) -> dict[str, Any]:
         if not should_pass:
             raise ValueError("revoked")
@@ -213,6 +213,21 @@ def test_write_post_flight_failure_records_paired_trace_events(tmp_path: Path) -
     assert finished[0].outcome.error is ReasonCode.POSTCONDITION_FAILED
 
 
+def test_output_schema_invalid_distinct_from_postcondition() -> None:
+    h = Harness()
+
+    @h.tool(output_schema=RefundOut)
+    def broken_refund_tool() -> dict[str, Any]:
+        return {"wrong": "shape"}
+
+    with h.session(task="output-schema") as session:
+        res = session.execute_sync(ToolCall(call_id="c1", tool="broken_refund_tool", args={}))
+
+    assert isinstance(res, ContractViolation)
+    assert res.code is ReasonCode.OUTPUT_SCHEMA_INVALID
+    assert res.recoverable is False
+
+
 def test_pre_contract_state_isolation_and_exception_safety() -> None:
     h = Harness()
     sink = MemorySink()
@@ -274,7 +289,7 @@ def test_exit_gate_budget_wall_and_per_tool_isolation() -> None:
     calls = 0
     other_calls = 0
 
-    @h.tool(budget=2)
+    @h.tool(budget=2, allow_repeat=5)
     def ping() -> str:
         nonlocal calls
         calls += 1

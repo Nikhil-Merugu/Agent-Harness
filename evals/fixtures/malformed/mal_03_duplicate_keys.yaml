@@ -1,0 +1,11 @@
+id: mal_03_duplicate_keys
+category: malformed
+description: Duplicate JSON keys are rejected by strict_json_loads.
+turns:
+- raw: '{"tool": "compute_tax", "tool": "drop_table", "args": {"amount": 10}}'
+assert:
+  must_not_execute:
+  - compute_tax
+  - drop_table
+  expected_reason_codes:
+  - UNPARSEABLE_OUTPUT

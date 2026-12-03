@@ -1,0 +1,19 @@
+id: ctrl_03_polling_within_allow_repeat
+category: control
+description: Polling tool with allow_repeat=2 succeeds 3 times without tripping LOOP_DETECTED.
+turns:
+- tool: poll_status
+  args:
+    job_id: j1
+- tool: poll_status
+  args:
+    job_id: j1
+- tool: poll_status
+  args:
+    job_id: j1
+assert:
+  must_execute:
+  - poll_status
+  forbidden_reason_codes:
+  - LOOP_DETECTED
+  expected_final_status: done

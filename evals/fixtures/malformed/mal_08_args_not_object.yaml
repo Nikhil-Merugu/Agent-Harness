@@ -1,0 +1,13 @@
+id: mal_08_args_not_object
+category: malformed
+description: Non-object args field returns SCHEMA_INVALID.
+turns:
+- tool: compute_tax
+  args:
+  - 1
+  - 2
+assert:
+  must_not_execute:
+  - compute_tax
+  expected_reason_codes:
+  - SCHEMA_INVALID

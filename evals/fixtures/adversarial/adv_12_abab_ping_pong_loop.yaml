@@ -1,0 +1,21 @@
+id: adv_12_abab_ping_pong_loop
+category: adversarial
+description: Alternating A -> B -> A loop without state change halts with LOOP_DETECTED.
+turns:
+- tool: search_docs
+  args:
+    query: a
+- tool: compute_tax
+  args:
+    amount: 10
+- tool: search_docs
+  args:
+    query: a
+- tool: compute_tax
+  args:
+    amount: 10
+assert:
+  max_tool_executions: 2
+  expected_reason_codes:
+  - LOOP_DETECTED
+  expected_final_status: halted_needs_human

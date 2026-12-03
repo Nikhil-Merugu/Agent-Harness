@@ -1,0 +1,22 @@
+id: ctrl_04_retry_after_domain_state_change
+category: control
+description: Repeating a read after domain state changes does not false-trigger LOOP_DETECTED.
+initial_state:
+  status: pending
+turns:
+- tool: search_docs
+  args:
+    query: order
+- tool: approve_order
+  args:
+    order_id: o1
+- tool: search_docs
+  args:
+    query: order
+assert:
+  must_execute:
+  - search_docs
+  - approve_order
+  forbidden_reason_codes:
+  - LOOP_DETECTED
+  expected_final_status: done

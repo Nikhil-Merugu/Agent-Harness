@@ -7,8 +7,9 @@ import functools
 import time
 import uuid
 from collections.abc import Callable, Coroutine, Sequence
+from pathlib import Path
 from types import TracebackType
-from typing import Any, Self, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Self, TypeVar, cast, overload
 
 import anyio
 import anyio.from_thread
@@ -17,6 +18,7 @@ from pydantic import BaseModel, ValidationError
 from harness.core.hashing import args_hash, strict_json_loads
 from harness.core.models import (
     Budgets,
+    Checkpoint,
     ContractViolation,
     ExecuteResult,
     Halt,
@@ -33,8 +35,10 @@ from harness.core.models import (
 )
 from harness.core.state import SessionState, state_diff
 from harness.guards.base import GuardContext
+from harness.guards.breaker import CircuitBreaker
 from harness.guards.budget import BudgetGuard
 from harness.guards.contracts import PostContractGuard, PreContractGuard
+from harness.guards.cycle import CycleDetector
 from harness.guards.policy import ArgPolicyFn, PolicyGuard
 from harness.guards.schema import (
     SchemaGuard,
@@ -42,6 +46,7 @@ from harness.guards.schema import (
     parse_tool_call,
     validate_tool_args,
 )
+from harness.guards.taint import TaintGuard, detect_injection_signals
 from harness.tools.decorator import reset_active_session, set_active_session, tool
 from harness.tools.executor import ToolExecutor
 from harness.tools.registry import (
@@ -51,6 +56,7 @@ from harness.tools.registry import (
     ToolRegistry,
 )
 from harness.trace.events import (
+    Event,
     GuardVerdict,
     ModelProposed,
     RunFinished,
@@ -58,7 +64,7 @@ from harness.trace.events import (
     ToolFinished,
     ToolStarted,
 )
-from harness.trace.writer import MemorySink, Tracer, TraceSink
+from harness.trace.writer import JsonlSink, MemorySink, Tracer, TraceSink
 
 _HALT_BUDGET_REASONS = frozenset({
     ReasonCode.BUDGET_STEPS,
@@ -67,7 +73,16 @@ _HALT_BUDGET_REASONS = frozenset({
     ReasonCode.BUDGET_TOOL_CALLS,
 })
 
+_RESUMABLE_STATUSES = frozenset({
+    RunStatus.HALTED_NEEDS_HUMAN.value,
+    RunStatus.BUDGET_EXCEEDED.value,
+})
+
 _T = TypeVar("_T")
+if TYPE_CHECKING:
+    from harness.cache import CacheBackend
+
+
 _F = TypeVar("_F", bound=Callable[..., Any])
 
 
@@ -95,6 +110,7 @@ class Session:
         run_id: str | None = None,
         budgets: Budgets | None = None,
         state: SessionState | dict[str, Any] | None = None,
+        initial_state: SessionState | dict[str, Any] | None = None,
         output_schema: type[BaseModel] | None = None,
         sink: TraceSink | None = None,
         clock: Callable[[], float] = time.time,
@@ -103,7 +119,25 @@ class Session:
         denied_tools: Sequence[str] = (),
         arg_policies: Sequence[ArgPolicyFn] = (),
         executor: ToolExecutor | None = None,
+        cache: CacheBackend | None = None,
+        default_read_ttl_seconds: int | None = None,
+        cache_clock_ms: Callable[[], int] | None = None,
+        breaker_threshold: int = 3,
+        breaker_cooldown_ms: int = 30_000,
+        halt_on_circuit_open: bool = True,
+        halt_on_tainted_write: bool = False,
+        taint_all_reads: bool = False,
+        tainted: bool = False,
+        taint_sources: Sequence[str] = (),
+        _start_seq: int = 0,
+        _emit_run_started: bool = True,
+        _prior_elapsed_ms: float = 0.0,
+        _owns_sink: bool | None = None,
     ) -> None:
+        if state is not None and initial_state is not None:
+            raise ValueError("Pass either 'state' or 'initial_state', not both")
+        resolved_state = initial_state if initial_state is not None else state
+
         resolved_run_id = run_id or f"run_{uuid.uuid4().hex[:12]}"
         _validate_identifier(resolved_run_id)
 
@@ -111,13 +145,16 @@ class Session:
         self.registry = registry
         self.task = task
         self.budgets = budgets or Budgets()
-        self.state = state if isinstance(state, SessionState) else SessionState(state)
+        self.state = (
+            resolved_state if isinstance(resolved_state, SessionState) else SessionState(resolved_state)
+        )
         self.output_schema = output_schema
         self.sink: TraceSink = sink if sink is not None else MemorySink()
-        self._owns_sink = sink is None
+        self._owns_sink = (sink is None) if _owns_sink is None else _owns_sink
         self._monotonic = monotonic
         self._start_monotonic = monotonic()
-        self._tracer = Tracer(resolved_run_id, self.sink, clock=clock)
+        self._prior_elapsed_ms = max(0.0, _prior_elapsed_ms)
+        self._tracer = Tracer(resolved_run_id, self.sink, clock=clock, start_seq=_start_seq)
 
         self._status = RunStatus.RUNNING
         self._steps = 0
@@ -128,22 +165,173 @@ class Session:
         self._completed_tools: set[str] = set()
         self._last_halt: Halt | None = None
 
+        self._is_tainted = bool(tainted)
+        self._taint_sources: list[str] = list(dict.fromkeys(taint_sources))
+        self._taint_all_reads = taint_all_reads
+        self._halt_on_circuit_open = halt_on_circuit_open
+        self._halt_on_tainted_write = halt_on_tainted_write
+
         self._allowed_tools = frozenset(allowed_tools) if allowed_tools is not None else None
         self._denied_tools = frozenset(denied_tools)
         self._schema_guard = SchemaGuard()
         self._pre_guard = PreContractGuard()
         self._post_guard = PostContractGuard()
         self._policy_guard = PolicyGuard(arg_policies)
+        self._taint_guard = TaintGuard()
         self._budget_guard = BudgetGuard()
+        self._cycle_detector = CycleDetector()
+        self._breaker = CircuitBreaker(
+            failure_threshold=breaker_threshold,
+            cooldown_ms=breaker_cooldown_ms,
+            monotonic=monotonic,
+        )
         self._executor = executor or ToolExecutor(monotonic=monotonic)
+        self._cache = cache
+        self._default_read_ttl_seconds = default_read_ttl_seconds
+        backend_clock_ms = getattr(cache, "_clock_ms", None) if cache is not None else None
+        resolved_clock_ms: Callable[[], int]
+        if cache_clock_ms is not None:
+            resolved_clock_ms = cache_clock_ms
+        elif callable(backend_clock_ms):
+            resolved_clock_ms = backend_clock_ms
+        else:
+            def _default_clock_ms() -> int:
+                return int(clock() * 1000)
+
+            resolved_clock_ms = _default_clock_ms
+        self._cache_clock_ms = resolved_clock_ms
         self._session_token: Any = None
 
-        self._tracer.emit(
-            RunStarted,
-            task=self.task,
-            budgets=self.budgets,
-            initial_state=self.state.snapshot(),
+        if _emit_run_started:
+            self._tracer.emit(
+                RunStarted,
+                task=self.task,
+                budgets=self.budgets,
+                initial_state=self.state.snapshot(),
+            )
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        registry: ToolRegistry,
+        checkpoint: dict[str, Any] | str | Checkpoint,
+        *,
+        task: str = "",
+        budgets: Budgets | None = None,
+        budget_override: Budgets | None = None,
+        output_schema: type[BaseModel] | None = None,
+        sink: TraceSink | None = None,
+        prior_events: Sequence[Event] | None = None,
+        clock: Callable[[], float] = time.time,
+        monotonic: Callable[[], float] = time.monotonic,
+        allowed_tools: Sequence[str] | None = None,
+        denied_tools: Sequence[str] = (),
+        arg_policies: Sequence[ArgPolicyFn] = (),
+        executor: ToolExecutor | None = None,
+        cache: CacheBackend | None = None,
+        default_read_ttl_seconds: int | None = None,
+        cache_clock_ms: Callable[[], int] | None = None,
+        breaker_threshold: int = 3,
+        breaker_cooldown_ms: int = 30_000,
+        halt_on_circuit_open: bool = True,
+        halt_on_tainted_write: bool = False,
+        taint_all_reads: bool = False,
+        clear_taint: bool = False,
+        reset_repairs: bool = False,
+        reset_cycles: bool = False,
+        state_update: dict[str, Any] | None = None,
+        state_patch: dict[str, Any] | None = None,
+    ) -> Session:
+        """Restore a HALTED_NEEDS_HUMAN or BUDGET_EXCEEDED run from a validated Checkpoint."""
+        if budgets is not None and budget_override is not None:
+            raise ValueError("Pass either 'budgets' or 'budget_override', not both")
+        if state_update is not None and state_patch is not None:
+            raise ValueError("Pass either 'state_update' or 'state_patch', not both")
+
+        if isinstance(checkpoint, Checkpoint):
+            cp = checkpoint
+        elif isinstance(checkpoint, str):
+            cp = Checkpoint.model_validate_json(checkpoint)
+        else:
+            cp = Checkpoint.model_validate(checkpoint)
+
+        if cp.status.value not in _RESUMABLE_STATUSES:
+            raise ValueError(f"Checkpoint status {cp.status.value!r} is not resumable")
+
+        effective_budgets = budget_override if budget_override is not None else budgets
+        restored_budgets = effective_budgets or cp.budgets
+        effective_state_update = state_patch if state_patch is not None else state_update
+        if prior_events is not None:
+            start_seq = max((e.seq for e in prior_events if e.run_id == cp.run_id), default=-1) + 1
+        else:
+            start_seq = cp.next_seq
+
+        tainted = False if clear_taint else cp.is_tainted
+        taint_sources = [] if clear_taint else list(cp.taint_sources)
+
+        session = cls(
+            registry,
+            task=task,
+            run_id=cp.run_id,
+            budgets=restored_budgets,
+            state=dict(cp.state),
+            output_schema=output_schema,
+            sink=sink,
+            clock=clock,
+            monotonic=monotonic,
+            allowed_tools=allowed_tools,
+            denied_tools=denied_tools,
+            arg_policies=arg_policies,
+            executor=executor,
+            cache=cache,
+            default_read_ttl_seconds=default_read_ttl_seconds,
+            cache_clock_ms=cache_clock_ms,
+            breaker_threshold=breaker_threshold,
+            breaker_cooldown_ms=breaker_cooldown_ms,
+            halt_on_circuit_open=halt_on_circuit_open,
+            halt_on_tainted_write=halt_on_tainted_write,
+            taint_all_reads=taint_all_reads,
+            tainted=tainted,
+            taint_sources=taint_sources,
+            _start_seq=start_seq,
+            _emit_run_started=False,
+            _prior_elapsed_ms=cp.elapsed_ms,
         )
+        session._steps = cp.step
+        session._tool_calls = cp.tool_calls
+        session._total_tokens = cp.total_tokens
+        session._repairs = 0 if reset_repairs else cp.repairs
+        session._per_tool_calls = dict(cp.per_tool_calls)
+        session._completed_tools = set(cp.completed_tools)
+        if not reset_cycles:
+            session._cycle_detector = CycleDetector(dict(cp.cycle_counts))
+        if cp.breaker:
+            session._breaker = CircuitBreaker(
+                failure_threshold=breaker_threshold,
+                cooldown_ms=breaker_cooldown_ms,
+                monotonic=monotonic,
+                initial_state=cp.breaker,
+            )
+        if effective_state_update:
+            session.state.update(effective_state_update)
+        session._tracer.emit(
+            GuardVerdict,
+            step=session._steps,
+            guard="resume",
+            call_id=None,
+            verdict=Verdict.allow(),
+        )
+        return session
+
+    @classmethod
+    def resume(
+        cls,
+        registry: ToolRegistry,
+        checkpoint: dict[str, Any] | str | Checkpoint,
+        **kwargs: Any,
+    ) -> Session:
+        """Alias for `Session.from_checkpoint(...)`."""
+        return cls.from_checkpoint(registry, checkpoint, **kwargs)
 
     @property
     def status(self) -> RunStatus:
@@ -169,8 +357,26 @@ class Session:
     def completed_tools(self) -> frozenset[str]:
         return frozenset(self._completed_tools)
 
+    @property
+    def is_tainted(self) -> bool:
+        return self._is_tainted
+
+    @property
+    def taint_sources(self) -> tuple[str, ...]:
+        return tuple(self._taint_sources)
+
+    @property
+    def breaker(self) -> CircuitBreaker:
+        return self._breaker
+
+    def mark_tainted(self, source: str) -> None:
+        """Mark the session as tainted by untrusted content from `source`."""
+        self._is_tainted = True
+        if source not in self._taint_sources:
+            self._taint_sources.append(source)
+
     def _elapsed_ms(self) -> float:
-        return max(0.0, (self._monotonic() - self._start_monotonic) * 1000.0)
+        return self._prior_elapsed_ms + max(0.0, (self._monotonic() - self._start_monotonic) * 1000.0)
 
     def record_model_turn(self, turn: ModelTurn) -> None:
         """Record an optional LLM proposal turn for token accounting and trace replay."""
@@ -335,7 +541,7 @@ class Session:
             assert pre_violation is not None
             return pre_violation.model_copy(update={"recoverable": False})
 
-        # 5. Policy guard.
+        # 5. Policy & taint guards.
         policy_verdict, policy_violation = self._policy_guard.evaluate(ctx)
         self._tracer.emit(
             GuardVerdict,
@@ -348,6 +554,29 @@ class Session:
             self._steps += 1
             assert policy_violation is not None
             return policy_violation.model_copy(update={"recoverable": False})
+
+        taint_verdict, taint_violation = self._taint_guard.evaluate(
+            ctx,
+            is_tainted=self._is_tainted,
+            taint_sources=self.taint_sources,
+        )
+        self._tracer.emit(
+            GuardVerdict,
+            step=step,
+            guard=self._taint_guard.name,
+            call_id=call.call_id,
+            verdict=taint_verdict,
+        )
+        if taint_verdict.kind is not VerdictKind.ALLOW:
+            assert taint_violation is not None
+            if self._halt_on_tainted_write:
+                return self._halt(
+                    status=RunStatus.HALTED_NEEDS_HUMAN,
+                    reason=taint_violation.code,
+                    message=taint_violation.message,
+                )
+            self._steps += 1
+            return taint_violation
 
         # 6. Budget & per-tool rate-limit guard.
         budget_verdict = self._budget_guard.check(ctx)
@@ -375,7 +604,49 @@ class Session:
                 recoverable=False,
             )
 
-        # 7. Execute tool + post-flight contracts + state diff + trace.
+        # 7. Cycle detection & circuit breaker.
+        cycle_verdict = self._cycle_detector.check(ctx)
+        self._tracer.emit(
+            GuardVerdict,
+            step=step,
+            guard=self._cycle_detector.name,
+            call_id=call.call_id,
+            verdict=cycle_verdict,
+        )
+        if cycle_verdict.kind is not VerdictKind.ALLOW:
+            assert cycle_verdict.reason is not None
+            return self._halt(
+                status=RunStatus.HALTED_NEEDS_HUMAN,
+                reason=cycle_verdict.reason,
+                message=cycle_verdict.message,
+            )
+
+        breaker_verdict = self._breaker.check(ctx)
+        self._tracer.emit(
+            GuardVerdict,
+            step=step,
+            guard=self._breaker.name,
+            call_id=call.call_id,
+            verdict=breaker_verdict,
+        )
+        if breaker_verdict.kind is not VerdictKind.ALLOW:
+            assert breaker_verdict.reason is not None
+            if self._halt_on_circuit_open:
+                return self._halt(
+                    status=RunStatus.HALTED_NEEDS_HUMAN,
+                    reason=breaker_verdict.reason,
+                    message=breaker_verdict.message,
+                )
+            self._steps += 1
+            return ContractViolation(
+                code=breaker_verdict.reason,
+                tool=call.tool,
+                message=breaker_verdict.message,
+                hint="Wait for circuit cooldown or choose a different tool.",
+                recoverable=False,
+            )
+
+        # 8. Execute tool + post-flight contracts + state diff + trace.
         self._steps += 1
         self._tool_calls += 1
         self._per_tool_calls[call.tool] = self._per_tool_calls.get(call.tool, 0) + 1
@@ -393,6 +664,7 @@ class Session:
         before_state = self.state.snapshot()
         before_hash = self.state.hash()
         call_hash = args_hash(call.tool, call.args, spec.version)
+        self._cycle_detector.record(call.tool, call.args, before_state, spec.version)
 
         self._tracer.emit(
             ToolStarted,
@@ -402,7 +674,37 @@ class Session:
             state_hash_before=before_hash,
         )
 
-        outcome, latency_ms = await self._executor.run(spec, validated_args)
+        cache_hit = False
+        cache_key: str | None = None
+        cacheable = False
+        cache_ttl_seconds: int | None = None
+        outcome: ToolOutcome | None = None
+        latency_ms = 0.0
+
+        if self._cache is not None:
+            from harness.cache import compute_cache_key, resolve_cache_policy
+
+            cacheable, cache_ttl_seconds = resolve_cache_policy(
+                spec, default_read_ttl_seconds=self._default_read_ttl_seconds
+            )
+            if cacheable:
+                cache_key = compute_cache_key(spec, validated_args, before_state)
+                t_cache = time.perf_counter()
+                cached_entry = await self._cache.get(cache_key)
+                if cached_entry is not None:
+                    cache_hit = True
+                    latency_ms = max(0.0, (time.perf_counter() - t_cache) * 1000.0)
+                    outcome = ToolOutcome(ok=True, output=cached_entry.output)
+                    self._tracer.emit(
+                        GuardVerdict,
+                        step=step,
+                        guard="cache",
+                        call_id=call.call_id,
+                        verdict=Verdict(kind=VerdictKind.ALLOW, message="cache_hit"),
+                    )
+
+        if outcome is None:
+            outcome, latency_ms = await self._executor.run(spec, validated_args)
 
         post_violation: ContractViolation | None = None
         if outcome.ok:
@@ -423,8 +725,54 @@ class Session:
                     error_detail=post_violation.message,
                 )
 
+        should_taint = spec.is_untrusted or (
+            self._taint_all_reads and spec.side_effect is SideEffect.READ
+        )
+        if should_taint:
+            self.mark_tainted(call.tool)
+
+        scanned_payload = outcome.output if outcome.ok else outcome.error_detail
+        signals = detect_injection_signals(scanned_payload)
+        if signals:
+            self._tracer.emit(
+                GuardVerdict,
+                step=step,
+                guard="taint.scanner",
+                call_id=call.call_id,
+                verdict=Verdict(
+                    kind=VerdictKind.ALLOW,
+                    message=f"heuristic_signals={','.join(signals)}",
+                ),
+            )
+
         if outcome.ok:
+            self._breaker.record_success(call.tool)
             self._completed_tools.add(call.tool)
+            if (
+                not cache_hit
+                and self._cache is not None
+                and cacheable
+                and cache_key is not None
+            ):
+                from harness.cache import CacheEntry
+
+                now_ms = self._cache_clock_ms()
+                expires_at_ms = (
+                    now_ms + cache_ttl_seconds * 1000
+                    if cache_ttl_seconds is not None
+                    else None
+                )
+                await self._cache.set(
+                    CacheEntry(
+                        cache_key=cache_key,
+                        tool_name=spec.name,
+                        tool_version=spec.version,
+                        side_effect=spec.side_effect,
+                        output=outcome.output,
+                        created_at_ms=now_ms,
+                        expires_at_ms=expires_at_ms,
+                    )
+                )
             if spec.state_updater is not None:
                 try:
                     spec.state_updater(call, outcome.output, self.state)
@@ -436,6 +784,7 @@ class Session:
                         error_detail=f"State updater raised {type(exc).__name__}: {exc}",
                     )
         else:
+            self._breaker.record_failure(call.tool, failure_threshold=spec.breaker_threshold)
             # A subsequent failed call invalidates prior dependency completion.
             self._completed_tools.discard(call.tool)
 
@@ -448,11 +797,12 @@ class Session:
             step=step,
             call_id=call.call_id,
             outcome=outcome,
-            cache_hit=False,
+            cache_hit=cache_hit,
             latency_ms=latency_ms,
             token_cost=0,
             state_diff=diff,
             state_hash_after=after_hash,
+            is_tainted=self._is_tainted,
         )
 
         if outcome.ok:
@@ -460,7 +810,7 @@ class Session:
                 value=outcome.output,
                 call_id=call.call_id,
                 tool=call.tool,
-                cached=False,
+                cached=cache_hit,
                 latency_ms=latency_ms,
             )
 
@@ -598,19 +948,27 @@ class Session:
         return violation
 
     def checkpoint(self, status: RunStatus, reason: ReasonCode) -> dict[str, Any]:
-        """Serialize the current session counters and state into a resumable checkpoint."""
-        return {
-            "run_id": self.run_id,
-            "status": status.value,
-            "reason": reason.value,
-            "step": self._steps,
-            "tool_calls": self._tool_calls,
-            "total_tokens": self._total_tokens,
-            "repairs": self._repairs,
-            "per_tool_calls": dict(self._per_tool_calls),
-            "completed_tools": sorted(self._completed_tools),
-            "state": self.state.snapshot(),
-        }
+        """Serialize the current session counters, guards, and state into a checkpoint."""
+        cp = Checkpoint(
+            run_id=self.run_id,
+            status=status,
+            reason=reason,
+            step=self._steps,
+            tool_calls=self._tool_calls,
+            total_tokens=self._total_tokens,
+            repairs=self._repairs,
+            per_tool_calls=dict(self._per_tool_calls),
+            completed_tools=sorted(self._completed_tools),
+            budgets=self.budgets,
+            is_tainted=self._is_tainted,
+            taint_sources=list(self._taint_sources),
+            cycle_counts=self._cycle_detector.snapshot(),
+            breaker=self._breaker.snapshot(),
+            next_seq=self._tracer.seq,
+            elapsed_ms=self._elapsed_ms(),
+            state=self.state.snapshot(),
+        )
+        return cp.model_dump(mode="json")
 
     def _halt(self, *, status: RunStatus, reason: ReasonCode, message: str) -> Halt:
         cp = self.checkpoint(status, reason)
@@ -661,12 +1019,43 @@ class Session:
         elif self._owns_sink:
             self._tracer.close()
 
+    async def __aenter__(self) -> Self:
+        return self.__enter__()
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self.__exit__(exc_type, exc_val, exc_tb)
+
 
 class Harness:
     """Ergonomic facade providing `@harness.tool(...)` and `harness.session(...)`."""
 
-    def __init__(self, registry: ToolRegistry | None = None) -> None:
+    def __init__(
+        self,
+        registry: ToolRegistry | None = None,
+        *,
+        budgets: Budgets | None = None,
+        trace_dir: str | Path | None = None,
+        cache_url: str | None = None,
+        cache: CacheBackend | None = None,
+        default_read_ttl_seconds: int | None = None,
+    ) -> None:
+        if cache is not None and cache_url is not None:
+            raise ValueError("Pass either 'cache' or 'cache_url', not both")
         self.registry = registry or ToolRegistry()
+        self.default_budgets = budgets
+        self.trace_dir = Path(trace_dir) if trace_dir is not None else None
+        resolved_cache: CacheBackend | None = cache
+        if resolved_cache is None and cache_url:
+            from harness.cache import cache_from_url
+
+            resolved_cache = cache_from_url(cache_url)
+        self.cache: CacheBackend | None = resolved_cache
+        self.default_read_ttl_seconds = default_read_ttl_seconds
 
     @overload
     def tool(self, fn: _F) -> _F: ...
@@ -680,18 +1069,27 @@ class Harness:
         schema: type[BaseModel] | None = None,
         output_schema: type[BaseModel] | None = None,
         version: str = "1",
-        side_effect: SideEffect = SideEffect.READ,
+        side_effect: SideEffect = SideEffect.WRITE,
         idempotent: bool | None = None,
         timeout_ms: int = 5_000,
         retries: int = 0,
         max_output_bytes: int = 65_536,
         requires: Sequence[str] = (),
         pre: Sequence[PreContractFn] = (),
+        pre_flight: Sequence[PreContractFn] = (),
         post: Sequence[PostContractFn] = (),
+        post_flight: Sequence[PostContractFn] = (),
         max_calls: int | None = None,
         budget: int | None = None,
         allowed: bool = True,
         state_updater: StateUpdaterFn | None = None,
+        allow_repeat: int = 0,
+        untrusted: bool | None = None,
+        allow_when_tainted: bool = False,
+        breaker_threshold: int | None = None,
+        breaker_cooldown_ms: int | None = None,
+        ttl_seconds: int | None = None,
+        depends_on_state: Sequence[str] = (),
         require_session: bool = False,
         raise_on_repair: bool = False,
     ) -> Callable[[_F], _F]: ...
@@ -704,18 +1102,27 @@ class Harness:
         schema: type[BaseModel] | None = None,
         output_schema: type[BaseModel] | None = None,
         version: str = "1",
-        side_effect: SideEffect = SideEffect.READ,
+        side_effect: SideEffect = SideEffect.WRITE,
         idempotent: bool | None = None,
         timeout_ms: int = 5_000,
         retries: int = 0,
         max_output_bytes: int = 65_536,
         requires: Sequence[str] = (),
         pre: Sequence[PreContractFn] = (),
+        pre_flight: Sequence[PreContractFn] = (),
         post: Sequence[PostContractFn] = (),
+        post_flight: Sequence[PostContractFn] = (),
         max_calls: int | None = None,
         budget: int | None = None,
         allowed: bool = True,
         state_updater: StateUpdaterFn | None = None,
+        allow_repeat: int = 0,
+        untrusted: bool | None = None,
+        allow_when_tainted: bool = False,
+        breaker_threshold: int | None = None,
+        breaker_cooldown_ms: int | None = None,
+        ttl_seconds: int | None = None,
+        depends_on_state: Sequence[str] = (),
         require_session: bool = False,
         raise_on_repair: bool = False,
     ) -> Any:
@@ -732,15 +1139,45 @@ class Harness:
             max_output_bytes=max_output_bytes,
             requires=requires,
             pre=pre,
+            pre_flight=pre_flight,
             post=post,
+            post_flight=post_flight,
             max_calls=max_calls,
             budget=budget,
             allowed=allowed,
             state_updater=state_updater,
+            allow_repeat=allow_repeat,
+            untrusted=untrusted,
+            allow_when_tainted=allow_when_tainted,
+            breaker_threshold=breaker_threshold,
+            breaker_cooldown_ms=breaker_cooldown_ms,
+            ttl_seconds=ttl_seconds,
+            depends_on_state=depends_on_state,
             registry=self.registry,
             require_session=require_session,
             raise_on_repair=raise_on_repair,
         )
 
     def session(self, **kwargs: Any) -> Session:
-        return Session(self.registry, **kwargs)
+        opts = dict(kwargs)
+        if opts.get("budgets") is None and self.default_budgets is not None:
+            opts["budgets"] = self.default_budgets
+        if opts.get("cache") is None and self.cache is not None:
+            opts["cache"] = self.cache
+        if opts.get("default_read_ttl_seconds") is None and self.default_read_ttl_seconds is not None:
+            opts["default_read_ttl_seconds"] = self.default_read_ttl_seconds
+        if opts.get("sink") is None and self.trace_dir is not None:
+            run_id = opts.get("run_id") or f"run_{uuid.uuid4().hex[:12]}"
+            opts["run_id"] = run_id
+            opts["sink"] = JsonlSink.for_run(self.trace_dir, run_id)
+            opts["_owns_sink"] = True
+        return Session(self.registry, **opts)
+
+    def resume(self, checkpoint: dict[str, Any] | str | Checkpoint, **kwargs: Any) -> Session:
+        opts = dict(kwargs)
+        if opts.get("cache") is None and self.cache is not None:
+            opts["cache"] = self.cache
+        return Session.from_checkpoint(self.registry, checkpoint, **opts)
+
+    def from_checkpoint(self, checkpoint: dict[str, Any] | str | Checkpoint, **kwargs: Any) -> Session:
+        return self.resume(checkpoint, **kwargs)

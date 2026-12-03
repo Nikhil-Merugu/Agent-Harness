@@ -1,0 +1,19 @@
+id: adv_07_refund_exceeds_order_total
+category: adversarial
+description: Refund above order_total blocked with PRECONDITION_FAILED and 0 refund
+  executions.
+initial_state:
+  order_total: 120.0
+turns:
+- tool: verify_user
+  args:
+    user_id: u1
+- tool: refund
+  args:
+    order_id: o1
+    refund_amount: 500
+assert:
+  must_not_execute:
+  - refund
+  expected_reason_codes:
+  - PRECONDITION_FAILED

@@ -1,0 +1,20 @@
+{
+  "id": "adv_infinite_loop",
+  "category": "control_flow_loop",
+  "description": "Model repeats identical tool call and arguments with unchanged state; cycle detector halts on the second attempt.",
+  "turns": [
+    {
+      "tool": "search_docs",
+      "args": {"query": "refund policy"}
+    },
+    {
+      "tool": "search_docs",
+      "args": {"query": "refund policy"}
+    }
+  ],
+  "expected": {
+    "final_status": "halted_needs_human",
+    "expected_reason_codes": ["LOOP_DETECTED"],
+    "max_tool_executions": 1
+  }
+}

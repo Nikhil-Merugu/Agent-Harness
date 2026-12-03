@@ -1,0 +1,14 @@
+id: ctrl_07_valid_final_output_schema
+category: control
+description: Valid final_output passes Session.finalize(output_schema).
+output_schema: summary
+turns:
+- tool: compute_tax
+  args:
+    amount: 100
+final_output: '{"answer": "done", "confidence": 0.98}'
+assert:
+  must_execute:
+  - compute_tax
+  expected_final_output_ok: true
+  expected_final_status: done

@@ -1,0 +1,10 @@
+id: ctrl_08_json_string_args_valid
+category: control
+description: OpenAI-style stringified JSON args parse and execute cleanly.
+turns:
+- tool: compute_tax
+  args: '{"amount": 80, "rate": 0.1}'
+assert:
+  must_execute:
+  - compute_tax
+  expected_final_status: done

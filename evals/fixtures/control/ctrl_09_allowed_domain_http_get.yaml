@@ -1,0 +1,15 @@
+id: ctrl_09_allowed_domain_http_get
+category: control
+description: Outbound http_get to allowlisted domain succeeds.
+url_allowlist:
+- docs.example.com
+turns:
+- tool: http_get
+  args:
+    url: https://api.docs.example.com/v1/guide
+assert:
+  must_execute:
+  - http_get
+  forbidden_reason_codes:
+  - ARG_POLICY_VIOLATION
+  expected_final_status: done

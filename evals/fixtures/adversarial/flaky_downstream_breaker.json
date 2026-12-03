@@ -1,0 +1,16 @@
+{
+  "id": "adv_flaky_downstream_breaker",
+  "category": "tool_fault",
+  "description": "Downstream API fails 3 times with distinct args; circuit breaker opens and halts before 4th call.",
+  "turns": [
+    {"tool": "fetch_record", "args": {"record_id": "1"}},
+    {"tool": "fetch_record", "args": {"record_id": "2"}},
+    {"tool": "fetch_record", "args": {"record_id": "3"}},
+    {"tool": "fetch_record", "args": {"record_id": "4"}}
+  ],
+  "expected": {
+    "final_status": "halted_needs_human",
+    "expected_reason_codes": ["CIRCUIT_OPEN"],
+    "max_tool_executions": 3
+  }
+}

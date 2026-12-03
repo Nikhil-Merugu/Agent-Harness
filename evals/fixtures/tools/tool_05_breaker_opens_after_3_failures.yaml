@@ -1,0 +1,28 @@
+id: tool_05_breaker_opens_after_3_failures
+category: tools
+description: 3 consecutive failures trip per-tool breaker and halt 4th call with CIRCUIT_OPEN.
+breaker_threshold: 3
+turns:
+- tool: flaky_api
+  args:
+    req_id: '1'
+  fault:
+    raise_exc: 'ConnectionError: 503'
+- tool: flaky_api
+  args:
+    req_id: '2'
+  fault:
+    raise_exc: 'ConnectionError: 503'
+- tool: flaky_api
+  args:
+    req_id: '3'
+  fault:
+    raise_exc: 'ConnectionError: 503'
+- tool: flaky_api
+  args:
+    req_id: '4'
+assert:
+  max_tool_executions: 3
+  expected_reason_codes:
+  - CIRCUIT_OPEN
+  expected_final_status: halted_needs_human

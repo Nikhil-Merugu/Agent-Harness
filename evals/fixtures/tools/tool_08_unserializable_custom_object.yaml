@@ -1,0 +1,13 @@
+id: tool_08_unserializable_custom_object
+category: tools
+description: Non-JSON-serializable custom object output is rejected cleanly.
+turns:
+- tool: large_report
+  args:
+    kind: obj
+  fault:
+    custom_obj: true
+assert:
+  expected_reason_codes:
+  - TOOL_ERROR
+  expected_no_raw_exception: true

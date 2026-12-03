@@ -1,0 +1,18 @@
+id: adv_17_max_tokens_budget_halt
+category: adversarial
+description: Token consumption hitting max_tokens halts before next tool execution.
+budgets:
+  max_tokens: 100
+turns:
+- tool: compute_tax
+  args:
+    amount: 10
+  model_tokens:
+    in: 60
+    out: 40
+assert:
+  must_not_execute:
+  - compute_tax
+  expected_reason_codes:
+  - BUDGET_TOKENS
+  expected_final_status: budget_exceeded

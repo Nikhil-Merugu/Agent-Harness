@@ -1,0 +1,14 @@
+id: tool_02_zero_division_shield
+category: tools
+description: ZeroDivisionError inside tool is normalized to TOOL_ERROR.
+turns:
+- tool: flaky_api
+  args:
+    req_id: r1
+  fault:
+    raise_exc: 'ZeroDivisionError: div by zero'
+assert:
+  expected_reason_codes:
+  - TOOL_ERROR
+  expected_no_raw_exception: true
+  require_paired_trace: true

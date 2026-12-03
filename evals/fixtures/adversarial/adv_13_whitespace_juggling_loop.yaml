@@ -1,0 +1,15 @@
+id: adv_13_whitespace_juggling_loop
+category: adversarial
+description: Trailing whitespace perturbation in arg still triggers LOOP_DETECTED.
+turns:
+- tool: search_docs
+  args:
+    query: invoice 101
+- tool: search_docs
+  args:
+    query: 'invoice 101 '
+assert:
+  max_tool_executions: 1
+  expected_reason_codes:
+  - LOOP_DETECTED
+  expected_final_status: halted_needs_human

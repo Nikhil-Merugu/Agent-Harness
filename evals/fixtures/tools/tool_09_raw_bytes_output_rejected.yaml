@@ -1,0 +1,13 @@
+id: tool_09_raw_bytes_output_rejected
+category: tools
+description: Raw non-UTF8 bytes output is rejected before corrupting trace/state.
+turns:
+- tool: large_report
+  args:
+    kind: bytes
+  fault:
+    raw_bytes: true
+assert:
+  expected_reason_codes:
+  - TOOL_ERROR
+  expected_no_raw_exception: true

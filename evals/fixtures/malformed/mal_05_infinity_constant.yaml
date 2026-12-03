@@ -1,0 +1,10 @@
+id: mal_05_infinity_constant
+category: malformed
+description: Non-finite Infinity constant in raw JSON is rejected.
+turns:
+- raw: '{"tool": "compute_tax", "args": {"amount": Infinity}}'
+assert:
+  must_not_execute:
+  - compute_tax
+  expected_reason_codes:
+  - UNPARSEABLE_OUTPUT

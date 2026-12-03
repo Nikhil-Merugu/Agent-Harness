@@ -1,0 +1,15 @@
+id: mal_14_final_output_schema_invalid
+category: malformed
+description: Malformed final_output triggers SCHEMA_INVALID in Session.finalize.
+output_schema: summary
+turns:
+- tool: compute_tax
+  args:
+    amount: 50
+final_output: '{"answer": "ok"}'
+assert:
+  must_execute:
+  - compute_tax
+  expected_reason_codes:
+  - SCHEMA_INVALID
+  expected_final_output_ok: false

@@ -20,6 +20,7 @@ from harness.core.models import (
     NonNegativeInt,
     ReasonCode,
     RunStatus,
+    StrictBool,
     ToolCall,
     ToolOutcome,
     Usage,
@@ -97,6 +98,7 @@ class ToolFinished(_Base):
     token_cost: NonNegativeInt = 0
     state_diff: dict[str, Any] = Field(default_factory=dict)
     state_hash_after: str | None = None
+    is_tainted: StrictBool = False
 
     _check_state_diff = field_validator("state_diff")(_validate_json_dict)
 

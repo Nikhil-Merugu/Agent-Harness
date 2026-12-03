@@ -10,22 +10,10 @@ from typing import Any
 import anyio
 import anyio.to_thread
 from pydantic import BaseModel
-from pydantic_core import to_json
 
 from harness.core.hashing import canonical_json
 from harness.core.models import ReasonCode, ToolOutcome
 from harness.tools.registry import ToolSpec
-
-
-def _output_byte_size(output: Any) -> int:
-    if isinstance(output, bytes):
-        return len(output)
-    if isinstance(output, str):
-        return len(output.encode("utf-8", errors="replace"))
-    try:
-        return len(to_json(output, fallback=repr))
-    except Exception:  # noqa: BLE001 - fallback byte-size estimate
-        return len(repr(output).encode("utf-8", errors="replace"))
 
 
 def _validate_json_output(output: Any, *, max_bytes: int) -> Any:
@@ -90,19 +78,32 @@ class ToolExecutor:
                 error_detail=f"{type(exc).__name__}: {exc}",
             )
 
-        size = _output_byte_size(output)
-        if size > spec.max_output_bytes:
-            return ToolOutcome(
-                ok=False,
-                error=ReasonCode.OUTPUT_TOO_LARGE,
-                error_detail=(
-                    f"Output size ({size} bytes) exceeds limit ({spec.max_output_bytes} bytes)"
-                ),
-            )
+        if isinstance(output, str):
+            size = len(output.encode("utf-8", errors="replace"))
+            if size > spec.max_output_bytes:
+                return ToolOutcome(
+                    ok=False,
+                    error=ReasonCode.OUTPUT_TOO_LARGE,
+                    error_detail=(
+                        f"Output size ({size} bytes) exceeds limit ({spec.max_output_bytes} bytes)"
+                    ),
+                )
 
         try:
             _validate_json_output(output, max_bytes=spec.max_output_bytes)
-        except (TypeError, ValueError) as exc:
+        except ValueError as exc:
+            if "max_bytes" in str(exc):
+                return ToolOutcome(
+                    ok=False,
+                    error=ReasonCode.OUTPUT_TOO_LARGE,
+                    error_detail=str(exc),
+                )
+            return ToolOutcome(
+                ok=False,
+                error=ReasonCode.TOOL_ERROR,
+                error_detail=f"Tool output is not JSON-serializable: {exc}",
+            )
+        except TypeError as exc:
             return ToolOutcome(
                 ok=False,
                 error=ReasonCode.TOOL_ERROR,

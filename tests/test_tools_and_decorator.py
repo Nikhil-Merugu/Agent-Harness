@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from typing import Any, Optional
 
 import anyio
@@ -243,7 +244,7 @@ def test_retry_only_for_non_write_tools() -> None:
     read_attempts = 0
     write_attempts = 0
 
-    @h.tool(side_effect=SideEffect.READ, retries=2)
+    @h.tool(side_effect=SideEffect.READ, untrusted=False, retries=2)
     def flaky_read() -> str:
         nonlocal read_attempts
         read_attempts += 1
@@ -296,3 +297,86 @@ def test_output_size_cap_and_non_json_output_rejected() -> None:
     assert r_obj.code is ReasonCode.TOOL_ERROR
     assert isinstance(r_bytes, ContractViolation)
     assert r_bytes.code is ReasonCode.TOOL_ERROR
+
+
+def test_fail_closed_defaults_and_ergonomic_aliases(tmp_path: Path) -> None:
+    h = Harness(budgets=Budgets(max_steps=10), trace_dir=tmp_path)
+
+    # Default side_effect is SideEffect.WRITE
+    @h.tool
+    def default_tool(x: int) -> int:
+        return x
+
+    # Default READ is untrusted=True; explicit untrusted=False opts out
+    @h.tool(side_effect=SideEffect.READ)
+    def external_read() -> str:
+        return "external"
+
+    @h.tool(side_effect=SideEffect.READ, untrusted=False)
+    def trusted_read() -> str:
+        return "internal"
+
+    def check_positive(call: ToolCall, state: dict[str, Any]) -> ContractViolation | None:
+        if call.args["n"] <= 0:
+            return ContractViolation(
+                code=ReasonCode.PRECONDITION_FAILED,
+                tool=call.tool,
+                message="n must be > 0",
+            )
+        return None
+
+    @h.tool(
+        side_effect=SideEffect.PURE,
+        pre_flight=[check_positive],
+        ttl_seconds=60,
+        depends_on_state=["mode"],
+    )
+    def pure_calc(n: int) -> int:
+        return n * 2
+
+    assert h.registry.get("default_tool") is not None
+    assert h.registry.get("default_tool").side_effect is SideEffect.WRITE  # type: ignore[union-attr]
+    assert h.registry.get("external_read").is_untrusted is True  # type: ignore[union-attr]
+    assert h.registry.get("trusted_read").is_untrusted is False  # type: ignore[union-attr]
+    assert h.registry.get("pure_calc").is_untrusted is False  # type: ignore[union-attr]
+
+    with pytest.raises(ValueError, match="cannot be untrusted=True"):
+
+        @h.tool(side_effect=SideEffect.PURE, untrusted=True)
+        def bad_pure(x: int) -> int:
+            return x
+
+    async def _run() -> None:
+        async with h.session(run_id="async_ctx", initial_state={"mode": "fast"}) as session:
+            assert isinstance(
+                await session.execute(ToolCall(call_id="c1", tool="trusted_read", args={})),
+                Ok,
+            )
+            assert not session.is_tainted
+
+            bad_pre = await session.execute(ToolCall(call_id="c2", tool="pure_calc", args={"n": 0}))
+            assert isinstance(bad_pre, ContractViolation)
+            assert bad_pre.code is ReasonCode.PRECONDITION_FAILED
+
+            assert isinstance(
+                await session.execute(ToolCall(call_id="c3", tool="external_read", args={})),
+                Ok,
+            )
+            assert session.is_tainted
+
+            # Default-WRITE tool is automatically blocked once tainted
+            blocked = await session.execute(
+                ToolCall(call_id="c4", tool="default_tool", args={"x": 1})
+            )
+            assert isinstance(blocked, ContractViolation)
+            assert blocked.code is ReasonCode.TAINTED_WRITE_BLOCKED
+
+    anyio.run(_run)
+
+    # Trace file was automatically created, flushed, and finalized on __aexit__
+    from harness import RunStatus, read_trace
+    from harness.trace.events import RunFinished
+
+    events = read_trace(tmp_path / "async_ctx.jsonl")
+    assert isinstance(events[-1], RunFinished)
+    assert events[-1].status is RunStatus.DONE

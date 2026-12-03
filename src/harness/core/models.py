@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import re
 from enum import StrEnum
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -55,6 +55,7 @@ class ReasonCode(StrEnum):
     # parse / schema
     UNPARSEABLE_OUTPUT = "UNPARSEABLE_OUTPUT"
     SCHEMA_INVALID = "SCHEMA_INVALID"
+    OUTPUT_SCHEMA_INVALID = "OUTPUT_SCHEMA_INVALID"
     # policy
     TOOL_NOT_FOUND = "TOOL_NOT_FOUND"
     TOOL_NOT_ALLOWED = "TOOL_NOT_ALLOWED"
@@ -234,6 +235,35 @@ class Halt(Frozen):
         if self.status in (RunStatus.RUNNING, RunStatus.DONE):
             raise ValueError(f"Halt cannot have status {self.status.value}")
         return self
+
+
+class Checkpoint(Frozen):
+    """Strict, versioned snapshot for pausing and resuming a session."""
+
+    checkpoint_version: Literal[1] = 1
+    run_id: Identifier
+    status: RunStatus
+    reason: ReasonCode
+    step: NonNegativeInt
+    tool_calls: NonNegativeInt
+    total_tokens: NonNegativeInt
+    repairs: NonNegativeInt
+    per_tool_calls: dict[Identifier, NonNegativeInt] = Field(default_factory=dict)
+    completed_tools: list[Identifier] = Field(default_factory=list)
+    budgets: Budgets
+    is_tainted: StrictBool = False
+    taint_sources: list[str] = Field(default_factory=list)
+    cycle_counts: dict[str, NonNegativeInt] = Field(default_factory=dict)
+    breaker: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    next_seq: NonNegativeInt = 0
+    elapsed_ms: NonNegativeFloat = 0.0
+    state: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("state")
+    @classmethod
+    def _validate_state_json(cls, value: dict[str, Any]) -> dict[str, Any]:
+        normalized: dict[str, Any] = json.loads(canonical_json(value))
+        return normalized
 
 
 ExecuteResult = Ok | ContractViolation | Halt

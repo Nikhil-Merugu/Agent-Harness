@@ -71,7 +71,7 @@ class ToolSpec:
     input_model: type[BaseModel]
     output_model: type[BaseModel] | None = None
     version: str = "1"
-    side_effect: SideEffect = SideEffect.READ
+    side_effect: SideEffect = SideEffect.WRITE
     idempotent: bool | None = None
     timeout_ms: int = 5_000
     retries: int = 0
@@ -82,6 +82,13 @@ class ToolSpec:
     max_calls: int | None = None
     allowed: bool = True
     state_updater: StateUpdaterFn | None = None
+    allow_repeat: int = 0
+    untrusted: bool | None = None
+    allow_when_tainted: bool = False
+    breaker_threshold: int | None = None
+    breaker_cooldown_ms: int | None = None
+    ttl_seconds: int | None = None
+    depends_on_state: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _validate_identifier(self.name)
@@ -94,8 +101,33 @@ class ToolSpec:
             raise ValueError(f"max_output_bytes must be > 0, got {self.max_output_bytes}")
         if self.max_calls is not None and self.max_calls < 0:
             raise ValueError(f"max_calls must be >= 0, got {self.max_calls}")
+        if self.allow_repeat < 0:
+            raise ValueError(f"allow_repeat must be >= 0, got {self.allow_repeat}")
+        if self.breaker_threshold is not None and self.breaker_threshold < 1:
+            raise ValueError(f"breaker_threshold must be >= 1, got {self.breaker_threshold}")
+        if self.breaker_cooldown_ms is not None and self.breaker_cooldown_ms < 0:
+            raise ValueError(f"breaker_cooldown_ms must be >= 0, got {self.breaker_cooldown_ms}")
+        if self.ttl_seconds is not None and self.ttl_seconds < 0:
+            raise ValueError(f"ttl_seconds must be >= 0, got {self.ttl_seconds}")
         for dep in self.requires:
             _validate_identifier(dep)
+        for key in self.depends_on_state:
+            _validate_identifier(key)
+
+        if self.side_effect is SideEffect.PURE:
+            if self.untrusted is True:
+                raise ValueError("SideEffect.PURE tools cannot be untrusted=True")
+            object.__setattr__(self, "untrusted", False)
+        elif self.side_effect is SideEffect.READ:
+            resolved = True if self.untrusted is None else bool(self.untrusted)
+            object.__setattr__(self, "untrusted", resolved)
+        else:
+            resolved = False if self.untrusted is None else bool(self.untrusted)
+            object.__setattr__(self, "untrusted", resolved)
+
+    @property
+    def is_untrusted(self) -> bool:
+        return bool(self.untrusted)
 
     @property
     def is_retryable(self) -> bool:

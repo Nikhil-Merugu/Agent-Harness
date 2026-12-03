@@ -1,0 +1,10 @@
+id: mal_07_missing_tool_field
+category: malformed
+description: JSON object without tool name fails parse guard.
+turns:
+- raw: '{"args": {"amount": 10}}'
+assert:
+  must_not_execute:
+  - compute_tax
+  expected_reason_codes:
+  - UNPARSEABLE_OUTPUT

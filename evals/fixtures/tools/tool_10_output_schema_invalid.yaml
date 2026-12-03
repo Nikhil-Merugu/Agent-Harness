@@ -1,0 +1,20 @@
+id: tool_10_output_schema_invalid
+category: tools
+description: Tool violating output_schema returns OUTPUT_SCHEMA_INVALID.
+initial_state:
+  order_total: 120.0
+turns:
+- tool: verify_user
+  args:
+    user_id: u1
+- tool: refund
+  args:
+    order_id: o1
+    refund_amount: 50
+  fault:
+    return_output:
+      bad: 1
+assert:
+  expected_reason_codes:
+  - OUTPUT_SCHEMA_INVALID
+  require_paired_trace: true

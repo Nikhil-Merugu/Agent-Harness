@@ -2,6 +2,7 @@ from harness.core.errors import HarnessError, HarnessHaltError, HarnessViolation
 from harness.core.hashing import args_hash, canonical_json, strict_json_loads
 from harness.core.models import (
     Budgets,
+    Checkpoint,
     ContractViolation,
     ExecuteResult,
     Halt,
@@ -21,6 +22,7 @@ from harness.core.state import SessionState, apply_diff, state_diff, state_hash
 
 __all__ = [
     "Budgets",
+    "Checkpoint",
     "ContractViolation",
     "ExecuteResult",
     "Halt",

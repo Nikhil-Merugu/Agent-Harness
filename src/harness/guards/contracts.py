@@ -66,9 +66,10 @@ class PostContractGuard:
                 spec.output_model.model_validate(output)
             except ValidationError as exc:
                 violation = ContractViolation(
-                    code=ReasonCode.POSTCONDITION_FAILED,
+                    code=ReasonCode.OUTPUT_SCHEMA_INVALID,
                     tool=call.tool,
                     message=f"Output schema invalid: {_format_validation_error(exc)}",
+                    recoverable=False,
                 )
                 return Verdict.reject(violation.code, violation.message), violation
 

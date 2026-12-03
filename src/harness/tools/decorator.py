@@ -85,18 +85,27 @@ def tool(
     schema: type[BaseModel] | None = None,
     output_schema: type[BaseModel] | None = None,
     version: str = "1",
-    side_effect: SideEffect = SideEffect.READ,
+    side_effect: SideEffect = SideEffect.WRITE,
     idempotent: bool | None = None,
     timeout_ms: int = 5_000,
     retries: int = 0,
     max_output_bytes: int = 65_536,
     requires: Sequence[str] = (),
     pre: Sequence[PreContractFn] = (),
+    pre_flight: Sequence[PreContractFn] = (),
     post: Sequence[PostContractFn] = (),
+    post_flight: Sequence[PostContractFn] = (),
     max_calls: int | None = None,
     budget: int | None = None,
     allowed: bool = True,
     state_updater: StateUpdaterFn | None = None,
+    allow_repeat: int = 0,
+    untrusted: bool | None = None,
+    allow_when_tainted: bool = False,
+    breaker_threshold: int | None = None,
+    breaker_cooldown_ms: int | None = None,
+    ttl_seconds: int | None = None,
+    depends_on_state: Sequence[str] = (),
     registry: ToolRegistry | None = None,
     require_session: bool = False,
     raise_on_repair: bool = False,
@@ -110,18 +119,27 @@ def tool(
     schema: type[BaseModel] | None = None,
     output_schema: type[BaseModel] | None = None,
     version: str = "1",
-    side_effect: SideEffect = SideEffect.READ,
+    side_effect: SideEffect = SideEffect.WRITE,
     idempotent: bool | None = None,
     timeout_ms: int = 5_000,
     retries: int = 0,
     max_output_bytes: int = 65_536,
     requires: Sequence[str] = (),
     pre: Sequence[PreContractFn] = (),
+    pre_flight: Sequence[PreContractFn] = (),
     post: Sequence[PostContractFn] = (),
+    post_flight: Sequence[PostContractFn] = (),
     max_calls: int | None = None,
     budget: int | None = None,
     allowed: bool = True,
     state_updater: StateUpdaterFn | None = None,
+    allow_repeat: int = 0,
+    untrusted: bool | None = None,
+    allow_when_tainted: bool = False,
+    breaker_threshold: int | None = None,
+    breaker_cooldown_ms: int | None = None,
+    ttl_seconds: int | None = None,
+    depends_on_state: Sequence[str] = (),
     registry: ToolRegistry | None = None,
     require_session: bool = False,
     raise_on_repair: bool = False,
@@ -135,6 +153,12 @@ def tool(
     - Returns `ContractViolation.render()` on `REPAIR` verdicts (unless `raise_on_repair=True`).
     - Raises `HarnessHaltError` (with `.checkpoint`) on `REJECT` or `Halt`.
     """
+    if pre and pre_flight:
+        raise ValueError("Pass either 'pre' or 'pre_flight', not both")
+    if post and post_flight:
+        raise ValueError("Pass either 'post' or 'post_flight', not both")
+    resolved_pre = pre_flight if pre_flight else pre
+    resolved_post = post_flight if post_flight else post
     effective_max_calls = max_calls if max_calls is not None else budget
 
     def decorator(target: Callable[..., Any]) -> Callable[..., Any]:
@@ -152,11 +176,18 @@ def tool(
             retries=retries,
             max_output_bytes=max_output_bytes,
             requires=tuple(requires),
-            pre=tuple(pre),
-            post=tuple(post),
+            pre=tuple(resolved_pre),
+            post=tuple(resolved_post),
             max_calls=effective_max_calls,
             allowed=allowed,
             state_updater=state_updater,
+            allow_repeat=allow_repeat,
+            untrusted=untrusted,
+            allow_when_tainted=allow_when_tainted,
+            breaker_threshold=breaker_threshold,
+            breaker_cooldown_ms=breaker_cooldown_ms,
+            ttl_seconds=ttl_seconds,
+            depends_on_state=tuple(depends_on_state),
         )
         if registry is not None:
             registry.register(spec)

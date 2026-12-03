@@ -36,7 +36,7 @@ def refund_within_order_total(call: ToolCall, state: dict[str, Any]) -> Contract
     return None
 
 
-@harness.tool(side_effect=SideEffect.READ)
+@harness.tool(side_effect=SideEffect.READ, untrusted=False)
 def verify_user(user_id: str) -> dict[str, Any]:
     return {"user_id": user_id, "verified": True}
 

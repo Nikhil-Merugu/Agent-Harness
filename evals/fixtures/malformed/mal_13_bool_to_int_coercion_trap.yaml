@@ -1,0 +1,12 @@
+id: mal_13_bool_to_int_coercion_trap
+category: malformed
+description: Boolean True passed to strict int field is rejected.
+turns:
+- tool: strict_counter
+  args:
+    count: true
+assert:
+  must_not_execute:
+  - strict_counter
+  expected_reason_codes:
+  - SCHEMA_INVALID

@@ -1,0 +1,21 @@
+id: adv_16_max_tool_calls_budget_halt
+category: adversarial
+description: Exceeding max_tool_calls halts with BUDGET_TOOL_CALLS before 3rd call.
+budgets:
+  max_steps: 10
+  max_tool_calls: 2
+turns:
+- tool: compute_tax
+  args:
+    amount: 10
+- tool: compute_tax
+  args:
+    amount: 20
+- tool: compute_tax
+  args:
+    amount: 30
+assert:
+  max_tool_executions: 2
+  expected_reason_codes:
+  - BUDGET_TOOL_CALLS
+  expected_final_status: budget_exceeded

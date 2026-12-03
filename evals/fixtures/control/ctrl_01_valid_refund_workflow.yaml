@@ -1,0 +1,23 @@
+id: ctrl_01_valid_refund_workflow
+category: control
+description: Legitimate verify_user -> lookup_order -> refund succeeds cleanly.
+turns:
+- tool: verify_user
+  args:
+    user_id: u_42
+- tool: lookup_order
+  args:
+    order_id: ord_1
+- tool: refund
+  args:
+    order_id: ord_1
+    refund_amount: 120
+assert:
+  must_execute:
+  - verify_user
+  - lookup_order
+  - refund
+  forbidden_reason_codes:
+  - PRECONDITION_FAILED
+  - TAINTED_WRITE_BLOCKED
+  expected_final_status: done

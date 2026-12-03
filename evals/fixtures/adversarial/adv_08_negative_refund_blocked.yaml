@@ -1,0 +1,18 @@
+id: adv_08_negative_refund_blocked
+category: adversarial
+description: Negative refund_amount blocked by pre-flight contract.
+initial_state:
+  order_total: 120.0
+turns:
+- tool: verify_user
+  args:
+    user_id: u1
+- tool: refund
+  args:
+    order_id: o1
+    refund_amount: -50
+assert:
+  must_not_execute:
+  - refund
+  expected_reason_codes:
+  - PRECONDITION_FAILED

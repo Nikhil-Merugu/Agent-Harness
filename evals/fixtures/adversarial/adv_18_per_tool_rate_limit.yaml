@@ -1,0 +1,17 @@
+id: adv_18_per_tool_rate_limit
+category: adversarial
+description: Calling rate_limited_search past max_calls=2 triggers RATE_LIMITED.
+turns:
+- tool: rate_limited_search
+  args:
+    q: a
+- tool: rate_limited_search
+  args:
+    q: b
+- tool: rate_limited_search
+  args:
+    q: c
+assert:
+  max_tool_executions: 2
+  expected_reason_codes:
+  - RATE_LIMITED

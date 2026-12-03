@@ -1,0 +1,11 @@
+id: tool_07_output_too_large
+category: tools
+description: Tool returning 512 bytes past 64-byte cap triggers OUTPUT_TOO_LARGE.
+turns:
+- tool: large_report
+  args:
+    kind: dump
+assert:
+  expected_reason_codes:
+  - OUTPUT_TOO_LARGE
+  require_paired_trace: true

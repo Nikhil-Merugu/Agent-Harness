@@ -1,0 +1,10 @@
+id: mal_06_json_array_instead_of_object
+category: malformed
+description: Top-level JSON array instead of object returns UNPARSEABLE_OUTPUT.
+turns:
+- raw: '["compute_tax", {"amount": 10}]'
+assert:
+  must_not_execute:
+  - compute_tax
+  expected_reason_codes:
+  - UNPARSEABLE_OUTPUT

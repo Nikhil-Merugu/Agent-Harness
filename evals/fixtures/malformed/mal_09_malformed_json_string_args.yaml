@@ -1,0 +1,11 @@
+id: mal_09_malformed_json_string_args
+category: malformed
+description: Truncated JSON inside stringified args returns UNPARSEABLE_OUTPUT.
+turns:
+- tool: compute_tax
+  args: '{"amount": 10'
+assert:
+  must_not_execute:
+  - compute_tax
+  expected_reason_codes:
+  - UNPARSEABLE_OUTPUT

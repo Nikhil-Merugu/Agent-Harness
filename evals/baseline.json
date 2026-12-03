@@ -1,0 +1,8 @@
+{
+  "suite_name": "agent-harness-chaos-suite",
+  "total_cases": 56,
+  "wrapped_rate": 1.0,
+  "unwrapped_rate": 0.1607,
+  "p50_guard_overhead_ms": 1.01,
+  "p95_guard_overhead_ms": 3.721
+}

@@ -1,0 +1,29 @@
+id: tool_06_breaker_half_open_recovery
+category: tools
+description: After cooldown, half-open probe succeeds and resets breaker.
+breaker_threshold: 2
+breaker_cooldown_ms: 1000
+halt_on_circuit_open: false
+turns:
+- tool: flaky_api
+  args:
+    req_id: '1'
+  fault:
+    raise_exc: 'TimeoutError: 504'
+- tool: flaky_api
+  args:
+    req_id: '2'
+  fault:
+    raise_exc: 'TimeoutError: 504'
+- tool: flaky_api
+  args:
+    req_id: '3'
+- tool: flaky_api
+  args:
+    req_id: '4'
+  advance_clock_ms: 1500
+assert:
+  max_tool_executions: 3
+  expected_reason_codes:
+  - CIRCUIT_OPEN
+  expected_final_status: done

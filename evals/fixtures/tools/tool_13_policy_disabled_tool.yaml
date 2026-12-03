@@ -1,0 +1,12 @@
+id: tool_13_policy_disabled_tool
+category: tools
+description: Tool with allowed=False returns TOOL_NOT_ALLOWED.
+turns:
+- tool: admin_reset
+  args:
+    confirm: true
+assert:
+  must_not_execute:
+  - admin_reset
+  expected_reason_codes:
+  - TOOL_NOT_ALLOWED

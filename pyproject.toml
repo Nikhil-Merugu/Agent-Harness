@@ -1,20 +1,37 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
 name = "agent-harness"
 version = "0.1.0"
 description = "Deterministic agent harness & evaluation engine"
 requires-python = ">=3.11"
-dependencies = ["pydantic>=2.6", "anyio>=4"]
+dependencies = [
+    "pydantic>=2.6,<3.0",
+    "anyio>=4.3",
+    "typer>=0.12",
+    "rich>=13.7",
+    "pyyaml>=6.0",
+]
+
+[project.scripts]
+harness = "harness.cli.main:app"
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff", "mypy"]
+redis = ["redis>=5.0"]
+dev = ["pytest>=8", "ruff", "mypy", "types-PyYAML"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/harness", "evals"]
 
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 100
-src = ["src", "tests"]
+src = ["src", "tests", "evals"]
 
 [tool.mypy]
 strict = true

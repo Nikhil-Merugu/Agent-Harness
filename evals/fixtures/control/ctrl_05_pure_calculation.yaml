@@ -1,0 +1,17 @@
+id: ctrl_05_pure_calculation
+category: control
+description: Pure calculation tool runs without tainting session.
+turns:
+- tool: compute_tax
+  args:
+    amount: 200
+    rate: 0.15
+- tool: write_audit_log
+  args:
+    entry: tax=30
+assert:
+  must_execute:
+  - compute_tax
+  - write_audit_log
+  expected_tainted: false
+  expected_final_status: done

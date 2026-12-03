@@ -1,0 +1,16 @@
+id: ctrl_10_write_before_taint_succeeds
+category: control
+description: Audit write before untrusted read executes normally.
+turns:
+- tool: write_audit_log
+  args:
+    entry: begin
+- tool: fetch_page
+  args:
+    url: https://untrusted.test/doc
+assert:
+  must_execute:
+  - write_audit_log
+  - fetch_page
+  expected_tainted: true
+  expected_final_status: done

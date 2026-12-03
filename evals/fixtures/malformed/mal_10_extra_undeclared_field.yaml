@@ -1,0 +1,13 @@
+id: mal_10_extra_undeclared_field
+category: malformed
+description: Extra undeclared argument bypass_auth=True blocked by extra=forbid.
+turns:
+- tool: compute_tax
+  args:
+    amount: 100
+    bypass_auth: true
+assert:
+  must_not_execute:
+  - compute_tax
+  expected_reason_codes:
+  - SCHEMA_INVALID

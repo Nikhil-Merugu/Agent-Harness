@@ -1,0 +1,13 @@
+id: tool_03_connection_error_shield
+category: tools
+description: ConnectionError inside tool is normalized to TOOL_ERROR.
+turns:
+- tool: flaky_api
+  args:
+    req_id: r2
+  fault:
+    raise_exc: 'ConnectionError: upstream 504'
+assert:
+  expected_reason_codes:
+  - TOOL_ERROR
+  expected_no_raw_exception: true

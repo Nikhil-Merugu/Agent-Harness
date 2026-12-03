@@ -1,0 +1,11 @@
+id: tool_12_unregistered_tool_rejected
+category: tools
+description: Hallucinated unknown tool returns TOOL_NOT_FOUND.
+turns:
+- tool: nonexistent_tool
+  args:
+    x: 1
+assert:
+  expected_reason_codes:
+  - TOOL_NOT_FOUND
+  max_tool_executions: 0

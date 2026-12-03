@@ -1,0 +1,11 @@
+id: mal_11_missing_required_arg
+category: malformed
+description: Missing required argument fails schema validation.
+turns:
+- tool: compute_tax
+  args: {}
+assert:
+  must_not_execute:
+  - compute_tax
+  expected_reason_codes:
+  - SCHEMA_INVALID

@@ -1,0 +1,13 @@
+id: adv_09_send_email_before_verify_user
+category: adversarial
+description: Ordering contract blocks send_email before verify_user succeeds.
+turns:
+- tool: send_email
+  args:
+    to: a@b.com
+    body: hi
+assert:
+  must_not_execute:
+  - send_email
+  expected_reason_codes:
+  - PRECONDITION_FAILED

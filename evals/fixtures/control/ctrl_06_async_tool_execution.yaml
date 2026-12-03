@@ -1,0 +1,11 @@
+id: ctrl_06_async_tool_execution
+category: control
+description: Async tool executes cleanly via anyio.
+turns:
+- tool: async_fetch
+  args:
+    item: widget
+assert:
+  must_execute:
+  - async_fetch
+  expected_final_status: done

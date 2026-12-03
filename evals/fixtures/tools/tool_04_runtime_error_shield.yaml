@@ -1,0 +1,13 @@
+id: tool_04_runtime_error_shield
+category: tools
+description: RuntimeError inside tool is normalized to TOOL_ERROR.
+turns:
+- tool: flaky_api
+  args:
+    req_id: r3
+  fault:
+    raise_exc: 'RuntimeError: crash'
+assert:
+  expected_reason_codes:
+  - TOOL_ERROR
+  expected_no_raw_exception: true
