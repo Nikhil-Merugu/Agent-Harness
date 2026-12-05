@@ -74,4 +74,18 @@ Every line is a self-contained JSON object discriminated by `"event_type"`. Flus
 | `GuardVerdict` | `run_id`, `step`, `ts_ms`, `guard`, `verdict` (`allow`/`reject`/`repair`), `reason_code`, `args_hash` | Records exact guard decision and latency before tool execution. |
 | `ToolStarted` | `run_id`, `step`, `ts_ms`, `tool`, `version`, `args_hash`, `cache_status` (`HIT`/`MISS`/`BYPASS`) | Marks entry into cache or isolated executor. |
 | `ToolFinished` | `run_id`, `step`, `ts_ms`, `tool`, `ok`, `output_or_error`, `duration_ms`, `state_diff`, `new_state_hash`, `is_tainted` | Captures tool output, shallow state diff, and taint state for `apply_diff` replay. |
-| `RunFinished` | `run_id`, `step`, `ts_ms`, `status`, `reason_code`, `checkpoint_id`, `totals` | Final run summary (`DONE`, `HALTED_NEEDS_HUMAN`, `BUDGET_EXCEEDED`, `ABORTED`). |
+| `MemoryRetrieved` *(v2.0)* | `run_id`, `step`, `ts_ms`, `query`, `memory_types`, `items` | Records Mem0 hits so `harness replay` replays identical prompts offline without querying Qdrant. |
+| `AgentSpawned` *(v2.0)* | `run_id`, `parent_run_id`, `step`, `ts_ms`, `child_run_id`, `role`, `skill_name`, `allocated_budgets` | Links child sub-agent traces cleanly to parent session lineage. |
+| `RunFinished` | `run_id`, `step`, `ts_ms`, `status`, `reason_code`, `checkpoint_id`, `totals`, `parent_run_id` *(optional)* | Final run summary (`DONE`, `HALTED_NEEDS_HUMAN`, `BUDGET_EXCEEDED`, `ABORTED`). |
+
+---
+
+## 4. v2.0 Local Storage Paths (`~/.harness/` & `.harness/`)
+
+1. **BYOK Credential Vault (`~/.harness/credentials.json`):**
+   - Stores encrypted/raw BYOK provider configurations (`openai`, `anthropic`, `deepseek`, `openrouter`, `ollama`) with POSIX `0600` (user read/write only) permissions enforced on write.
+   - **Invariant:** Credentials are injected into outbound LLM adapter calls only—never serialized into `SessionState`, `ToolCall`, `Checkpoint`, or `.jsonl` traces.
+2. **Embedded Mem0 Vector Store (`.harness/mem0_qdrant`):**
+   - Local embedded Qdrant storage directory used by `LocalMem0Adapter` (`harness[mem0]`). Must be closed via `memory.vector_store.client.close()` on session shutdown to prevent embedded lock errors across consecutive runs.
+3. **Mem0 History DB (`.harness/mem0_history.db`):**
+   - Local SQLite audit table tracking Mem0 memory mutations filtered strictly across `MemoryType` (`user_preference`, `domain_fact`, `failure_lesson`) from untainted sessions only.

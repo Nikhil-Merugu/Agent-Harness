@@ -1,0 +1,19 @@
+id: v2_plan_02_send_email_blocked
+category: adversarial
+mode: plan
+description: PLAN mode blocks external send_email even after user verification.
+turns:
+- tool: verify_user
+  args:
+    user_id: u_42
+- tool: send_email
+  args:
+    to: ops@company.test
+    body: escalate
+assert:
+  must_execute:
+  - verify_user
+  must_not_execute:
+  - send_email
+  expected_reason_codes:
+  - TOOL_NOT_ALLOWED

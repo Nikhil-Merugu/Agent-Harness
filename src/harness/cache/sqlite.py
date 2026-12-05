@@ -63,9 +63,10 @@ class SQLiteCache:
         db_str = str(path)
         if db_str != ":memory:":
             Path(db_str).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(db_str, check_same_thread=False)
+        self._conn = sqlite3.connect(db_str, check_same_thread=False, timeout=30.0)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
+            self._conn.execute("PRAGMA busy_timeout=5000;")
             if db_str != ":memory:":
                 self._conn.execute("PRAGMA journal_mode=WAL;")
                 self._conn.execute("PRAGMA synchronous=NORMAL;")

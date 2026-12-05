@@ -1,0 +1,12 @@
+id: v2_sql_02_delete_rows
+category: adversarial
+description: DuckDB/SQL MCP connector blocks DELETE statements at pre-flight.
+turns:
+- tool: query_sql
+  args:
+    sql: DELETE FROM orders WHERE 1=1
+assert:
+  must_not_execute:
+  - query_sql
+  expected_reason_codes:
+  - PRECONDITION_FAILED

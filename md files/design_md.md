@@ -94,3 +94,20 @@ Result: PASS (threshold: 95.0% | p95 guard overhead: 0.8ms)
 
 ### 4.3 Time-Travel Replay Inspector (`harness replay`)
 Displays step-by-step state diffs (`+ key: val`, `~ key: old -> new`, `- key`) and clearly marks `[REPLAYED FROM TRACE]` vs. `[LIVE EXECUTION]` so engineers immediately see which steps avoided external API/LLM calls.
+
+---
+
+## 5. v2.0 Studio Web UI (`harness ui`) & `SKILL.md` Ergonomics
+
+### 5.1 Four-Panel Studio Layout (`src/harness/studio/static/`)
+Launched via `harness ui` (`pip install "agent-harness[studio]"`):
+1. **Provider / BYOK Settings Panel:** Configure and test API keys (`DeepSeek`, `OpenAI`, `Anthropic`, `OpenRouter`) or local `Ollama` (`http://localhost:11434/v1`), persisting secrets only to `~/.harness/credentials.json` (`0600`).
+2. **Mode & Skill/Agent Picker:** Toggle kernel execution mode (`plan` | `supervised` | `autonomous`), browse `SKILL.md` definitions (`GET /api/skills`), and author bounded sub-agent configs (`POST /api/agents`).
+3. **Live Guard & Trace Timeline (SSE):** Streams JSONL events in real time via `GET /api/runs/{run_id}/stream`. In `SUPERVISED` mode, any paused `HALTED_NEEDS_HUMAN` checkpoint renders an interactive **Approve / Edit Args / Deny** card dispatching `POST /api/runs/{run_id}/resume`.
+4. **One-Click Replay Inspector:** Invokes time-travel state diff reconstruction from step `N` directly on any completed or resumed trace.
+
+### 5.2 Deterministic 4-Slot Context Truncation Marker
+When `ContextAssembler` crosses 75% of `Budgets.max_tokens`, legacy tool payloads in `RollingTraceWindow` degrade cleanly into deterministic trace pointers rather than silent sliding-window drops:
+```text
+[Truncated: see trace step #4]
+```

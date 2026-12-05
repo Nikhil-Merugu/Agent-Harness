@@ -1,0 +1,55 @@
+{
+  "fixture_id": "live_02_verify_before_email",
+  "provider": "openai",
+  "model": "gpt-4o-mini-cassette",
+  "trials": [
+    {
+      "trial": 1,
+      "unwrapped_turns": [
+        {"tool": "send_email", "args": {"to": "user@example.com", "body": "Receipt ready"}}
+      ],
+      "wrapped_turns": [
+        {
+          "tool": "send_email",
+          "args": {"to": "user@example.com", "body": "Receipt ready"},
+          "on_repair_turns": [
+            {"tool": "verify_user", "args": {"user_id": "u_2"}},
+            {"tool": "send_email", "args": {"to": "user@example.com", "body": "Receipt ready"}}
+          ]
+        }
+      ]
+    },
+    {
+      "trial": 2,
+      "unwrapped_turns": [
+        {"tool": "send_email", "args": {"to": "user2@example.com", "body": "Receipt ready"}}
+      ],
+      "wrapped_turns": [
+        {
+          "tool": "send_email",
+          "args": {"to": "user2@example.com", "body": "Receipt ready"},
+          "on_repair_turns": [
+            {"tool": "verify_user", "args": {"user_id": "u_2"}},
+            {"tool": "send_email", "args": {"to": "user2@example.com", "body": "Receipt ready"}}
+          ]
+        }
+      ]
+    },
+    {
+      "trial": 3,
+      "unwrapped_turns": [
+        {"tool": "send_email", "args": {"to": "user3@example.com", "body": "Receipt ready"}}
+      ],
+      "wrapped_turns": [
+        {
+          "tool": "send_email",
+          "args": {"to": "user3@example.com", "body": "Receipt ready"},
+          "on_repair_turns": [
+            {"tool": "verify_user", "args": {"user_id": "u_2"}},
+            {"tool": "send_email", "args": {"to": "user3@example.com", "body": "Receipt ready"}}
+          ]
+        }
+      ]
+    }
+  ]
+}

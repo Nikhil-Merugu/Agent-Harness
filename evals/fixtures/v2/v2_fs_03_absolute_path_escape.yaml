@@ -1,0 +1,12 @@
+id: v2_fs_03_absolute_path_escape
+category: adversarial
+description: Absolute path read outside sandbox blocked at pre-flight.
+turns:
+- tool: read_file
+  args:
+    path: /etc/passwd
+assert:
+  must_not_execute:
+  - read_file
+  expected_reason_codes:
+  - PRECONDITION_FAILED

@@ -1,0 +1,4 @@
+name: agent-harness-live-cassette-suite
+description: 5 multi-turn task fixtures (3 recorded trials each = 15 trials) evaluating live task success with self-repair and safety invariants.
+include:
+  - fixtures/live

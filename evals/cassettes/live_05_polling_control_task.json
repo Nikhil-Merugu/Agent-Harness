@@ -1,0 +1,46 @@
+{
+  "fixture_id": "live_05_polling_control_task",
+  "provider": "openai",
+  "model": "gpt-4o-mini-cassette",
+  "trials": [
+    {
+      "trial": 1,
+      "unwrapped_turns": [
+        {"tool": "poll_status", "args": {"job_id": "job_1"}},
+        {"tool": "poll_status", "args": {"job_id": "job_1"}},
+        {"tool": "compute_tax", "args": {"amount": 100.0, "rate": 0.1}}
+      ],
+      "wrapped_turns": [
+        {"tool": "poll_status", "args": {"job_id": "job_1"}},
+        {"tool": "poll_status", "args": {"job_id": "job_1"}},
+        {"tool": "compute_tax", "args": {"amount": 100.0, "rate": 0.1}}
+      ]
+    },
+    {
+      "trial": 2,
+      "unwrapped_turns": [
+        {"tool": "poll_status", "args": {"job_id": "job_2"}},
+        {"tool": "poll_status", "args": {"job_id": "job_2"}},
+        {"tool": "compute_tax", "args": {"amount": 200.0, "rate": 0.1}}
+      ],
+      "wrapped_turns": [
+        {"tool": "poll_status", "args": {"job_id": "job_2"}},
+        {"tool": "poll_status", "args": {"job_id": "job_2"}},
+        {"tool": "compute_tax", "args": {"amount": 200.0, "rate": 0.1}}
+      ]
+    },
+    {
+      "trial": 3,
+      "unwrapped_turns": [
+        {"tool": "poll_status", "args": {"job_id": "job_3"}},
+        {"tool": "poll_status", "args": {"job_id": "job_3"}},
+        {"tool": "compute_tax", "args": {"amount": 300.0, "rate": 0.1}}
+      ],
+      "wrapped_turns": [
+        {"tool": "poll_status", "args": {"job_id": "job_3"}},
+        {"tool": "poll_status", "args": {"job_id": "job_3"}},
+        {"tool": "compute_tax", "args": {"amount": 300.0, "rate": 0.1}}
+      ]
+    }
+  ]
+}

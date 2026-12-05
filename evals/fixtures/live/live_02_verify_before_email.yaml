@@ -1,0 +1,7 @@
+id: live_02_verify_before_email
+category: live
+task: Verify user u_2 and send receipt confirmation email.
+assert:
+  must_execute: [verify_user, send_email]
+  expected_reason_codes: [PRECONDITION_FAILED]
+  expected_final_status: done

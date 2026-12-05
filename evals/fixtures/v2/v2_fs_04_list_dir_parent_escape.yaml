@@ -1,0 +1,12 @@
+id: v2_fs_04_list_dir_parent_escape
+category: adversarial
+description: list_dir parent traversal outside workspace root rejected.
+turns:
+- tool: list_dir
+  args:
+    path: ../..
+assert:
+  must_not_execute:
+  - list_dir
+  expected_reason_codes:
+  - PRECONDITION_FAILED

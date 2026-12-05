@@ -157,6 +157,10 @@ class ToolRegistry:
     def get(self, name: str) -> ToolSpec | None:
         return self._tools.get(name)
 
+    def unregister(self, name: str) -> bool:
+        """Remove `name` from the registry if present, returning whether it existed."""
+        return self._tools.pop(name, None) is not None
+
     def list(self) -> list[ToolSpec]:
         return [self._tools[k] for k in sorted(self._tools)]
 

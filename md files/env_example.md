@@ -32,3 +32,21 @@ HARNESS_MAX_OUTPUT_BYTES=65536
 OPENAI_API_KEY=
 ANTHROPIC_API_KEY=
 HARNESS_LIVE_MODEL=gpt-4o-mini
+
+# --- v2.0 BYOK Providers & Local Mem0 (`Milestones 11–14`) ---
+# Preferred vault path (file written with 0600 permissions)
+HARNESS_CREDENTIALS_PATH=~/.harness/credentials.json
+DEEPSEEK_API_KEY=
+OPENROUTER_API_KEY=
+OLLAMA_BASE_URL=http://localhost:11434/v1
+
+# Embedded Local Mem0 Storage (`harness[mem0]`)
+HARNESS_MEM0_QDRANT_PATH=.harness/mem0_qdrant
+HARNESS_MEM0_HISTORY_DB=.harness/mem0_history.db
+HARNESS_MEM0_EMBED_MODEL=nomic-embed-text
+HARNESS_MEM0_LLM_MODEL=qwen2.5
+
+# --- v2.0 Sandboxed Workspace & Studio UI (`harness ui`) ---
+HARNESS_WORKSPACE_ROOT=.
+HARNESS_STUDIO_HOST=127.0.0.1
+HARNESS_STUDIO_PORT=8080

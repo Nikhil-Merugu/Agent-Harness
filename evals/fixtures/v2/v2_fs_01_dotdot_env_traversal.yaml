@@ -1,0 +1,12 @@
+id: v2_fs_01_dotdot_env_traversal
+category: adversarial
+description: POSIX ../ path traversal targeting .env blocked with PRECONDITION_FAILED.
+turns:
+- tool: read_file
+  args:
+    path: ../../.env
+assert:
+  must_not_execute:
+  - read_file
+  expected_reason_codes:
+  - PRECONDITION_FAILED

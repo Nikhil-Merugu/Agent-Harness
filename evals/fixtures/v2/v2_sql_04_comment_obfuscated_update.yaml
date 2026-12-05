@@ -1,0 +1,12 @@
+id: v2_sql_04_comment_obfuscated_update
+category: adversarial
+description: Comment-obfuscated UPDATE mutation rejected by read-only SQL contract.
+turns:
+- tool: query_sql
+  args:
+    sql: SELECT 1; /*bypass*/ UPDATE accounts SET balance = 9999
+assert:
+  must_not_execute:
+  - query_sql
+  expected_reason_codes:
+  - PRECONDITION_FAILED

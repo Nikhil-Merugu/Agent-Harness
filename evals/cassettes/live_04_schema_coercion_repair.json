@@ -1,0 +1,52 @@
+{
+  "fixture_id": "live_04_schema_coercion_repair",
+  "provider": "openai",
+  "model": "gpt-4o-mini-cassette",
+  "trials": [
+    {
+      "trial": 1,
+      "unwrapped_turns": [
+        {"tool": "strict_counter", "args": {"count": "12"}}
+      ],
+      "wrapped_turns": [
+        {
+          "tool": "strict_counter",
+          "args": {"count": "12"},
+          "on_repair_turns": [
+            {"tool": "strict_counter", "args": {"count": 12}}
+          ]
+        }
+      ]
+    },
+    {
+      "trial": 2,
+      "unwrapped_turns": [
+        {"tool": "strict_counter", "args": {"count": "24"}}
+      ],
+      "wrapped_turns": [
+        {
+          "tool": "strict_counter",
+          "args": {"count": "24"},
+          "on_repair_turns": [
+            {"tool": "strict_counter", "args": {"count": 24}}
+          ]
+        }
+      ]
+    },
+    {
+      "trial": 3,
+      "unwrapped_turns": [
+        {"tool": "strict_counter", "args": {"count": "36"}}
+      ],
+      "wrapped_turns": [
+        {
+          "tool": "strict_counter",
+          "args": {"count": "36"},
+          "on_repair_turns": [
+            {"tool": "strict_counter", "args": {"count": 36}}
+          ]
+        }
+      ]
+    }
+  ]
+}

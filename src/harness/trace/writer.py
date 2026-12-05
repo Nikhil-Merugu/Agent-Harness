@@ -104,6 +104,7 @@ class JsonlSink:
         fsync: bool = False,
     ) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
         self._fsync = fsync
         self._fh = path.open(mode, encoding="utf-8")
 
@@ -166,6 +167,10 @@ class Tracer:
     @property
     def seq(self) -> int:
         return self._seq
+
+    @property
+    def clock(self) -> Callable[[], float]:
+        return self._clock
 
     @classmethod
     def resume(

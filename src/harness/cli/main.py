@@ -5,13 +5,24 @@ import json
 from pathlib import Path
 from typing import Annotated
 
+import anyio
 import typer
+from evals.cache_bench import render_cache_benchmark, run_cache_benchmark
 from evals.gate import check_gate, write_baseline
+from evals.live import LiveSuiteReport, run_live_suite
 from evals.metrics import SuiteReport
 from evals.runner import run_suite
 from rich.console import Console
 from rich.table import Table
 
+from harness.adapters.mcp_proxy import (
+    MCPProxy,
+    MCPProxyPolicy,
+    SubprocessMCPUpstream,
+    load_mcp_policy,
+)
+from harness.plugins.data import build_fs_mcp_server, build_sql_mcp_server
+from harness.studio import serve_studio
 from harness.trace.replay import ReplayResult, TraceReplayEngine
 from harness.trace.writer import read_trace
 
@@ -77,6 +88,44 @@ def _render_report(report: SuiteReport, *, min_pass_rate: float, passed: bool, r
             console.print(f"[red]Gate error:[/red] {reason}")
 
 
+def _render_live_report(report: LiveSuiteReport, *, min_pass_rate: float, passed: bool) -> None:
+    table = Table(
+        title=(
+            f"agent-harness eval (live): {report.suite_name} "
+            f"[{report.provider}:{report.model}, {report.trials_per_fixture} trials/case]"
+        )
+    )
+    table.add_column("Fixture", style="cyan")
+    table.add_column("Trials", justify="right")
+    table.add_column("Unwrapped Task Success (95% CI)", justify="right")
+    table.add_column("Harness Task Success (95% CI)", justify="right", style="bold green")
+
+    for c in report.cases:
+        u_ci = f"[{c.unwrapped_ci_95[0] * 100:.0f}%, {c.unwrapped_ci_95[1] * 100:.0f}%]"
+        w_ci = f"[{c.wrapped_ci_95[0] * 100:.0f}%, {c.wrapped_ci_95[1] * 100:.0f}%]"
+        table.add_row(
+            c.fixture_id,
+            str(c.trials),
+            f"{c.unwrapped_rate * 100:.1f}% {u_ci}",
+            f"{c.wrapped_rate * 100:.1f}% {w_ci}",
+        )
+
+    table.add_section()
+    tu_ci = f"[{report.unwrapped_ci_95[0] * 100:.1f}%, {report.unwrapped_ci_95[1] * 100:.1f}%]"
+    tw_ci = f"[{report.wrapped_ci_95[0] * 100:.1f}%, {report.wrapped_ci_95[1] * 100:.1f}%]"
+    table.add_row(
+        "TASK SUCCESS RATE",
+        str(report.total_trials),
+        f"{report.unwrapped_rate * 100:.1f}% {tu_ci}",
+        f"{report.wrapped_rate * 100:.1f}% {tw_ci}",
+        style="bold",
+    )
+    console.print(table)
+    status_tag = "[bold green]PASS[/bold green]" if passed else "[bold red]FAIL[/bold red]"
+    mode_src = "fresh API recording" if report.recorded_fresh else "recorded cassette replay"
+    console.print(f"Result: {status_tag} (threshold: {min_pass_rate:.1%} | source: {mode_src})")
+
+
 @app.command("eval")
 def eval_command(
     suite: Annotated[
@@ -99,6 +148,26 @@ def eval_command(
         Path | None,
         typer.Option("--save-baseline", help="Write measured baseline metrics to this JSON file."),
     ] = None,
+    trials: Annotated[
+        int,
+        typer.Option("--trials", min=1, help="Trials per fixture in live mode."),
+    ] = 3,
+    cassette_dir: Annotated[
+        Path,
+        typer.Option("--cassette-dir", help="Cassette directory for live-mode recording/replay."),
+    ] = Path("evals/cassettes"),
+    provider: Annotated[
+        str,
+        typer.Option("--provider", help="Live API provider ('openai' or 'anthropic')."),
+    ] = "openai",
+    model: Annotated[
+        str | None,
+        typer.Option("--model", help="Optional frontier model override when --record is enabled."),
+    ] = None,
+    record: Annotated[
+        bool,
+        typer.Option("--record", help="Call live API to record fresh cassettes (requires API key)."),
+    ] = False,
     json_output: Annotated[
         bool,
         typer.Option("--json", help="Emit JSON report only."),
@@ -109,11 +178,31 @@ def eval_command(
         typer.echo(f"Invalid --mode {mode!r}; choose 'scripted' or 'live'.", err=True)
         raise typer.Exit(code=2)
     if mode == "live":
-        typer.echo(
-            "Live LLM mode is scheduled for Milestone 10; run offline with --mode scripted.",
-            err=True,
+        live_report = run_live_suite(
+            suite,
+            cassette_dir=cassette_dir,
+            trials=trials,
+            provider=provider,
+            model=model,
+            record=record,
         )
-        raise typer.Exit(code=2)
+        passed = live_report.wrapped_rate >= min_pass_rate
+        if json_output:
+            payload = live_report.to_dict()
+            payload["gate"] = {
+                "passed": passed,
+                "reasons": []
+                if passed
+                else [
+                    f"wrapped_task_success_rate {live_report.wrapped_rate:.4f} < {min_pass_rate:.4f}"
+                ],
+            }
+            typer.echo(json.dumps(payload, indent=2))
+        else:
+            _render_live_report(live_report, min_pass_rate=min_pass_rate, passed=passed)
+        if not passed:
+            raise typer.Exit(code=1)
+        return
 
     report = run_suite(suite)
     if save_baseline is not None:
@@ -244,6 +333,163 @@ def replay_command(
         typer.echo(json.dumps(payload, indent=2))
     else:
         _render_replay(result)
+
+
+@app.command("mcp-proxy")
+def mcp_proxy_command(
+    command: Annotated[
+        list[str],
+        typer.Argument(help="Upstream MCP server command and args (preceded by `--`)."),
+    ],
+    policy: Annotated[
+        Path | None,
+        typer.Option("--policy", help="YAML policy file defining allowed tools, schemas, and limits."),
+    ] = None,
+    transport: Annotated[
+        str,
+        typer.Option("--transport", help="Proxy transport: 'stdio' or 'sse'."),
+    ] = "stdio",
+    host: Annotated[
+        str,
+        typer.Option("--host", help="Bind host when --transport=sse."),
+    ] = "127.0.0.1",
+    port: Annotated[
+        int,
+        typer.Option("--port", min=0, max=65535, help="Bind port when --transport=sse."),
+    ] = 8765,
+    trace_dir: Annotated[
+        Path | None,
+        typer.Option("--trace-dir", help="Optional JSONL trace output directory."),
+    ] = None,
+    allow_unlisted: Annotated[
+        bool,
+        typer.Option(
+            "--allow-unlisted",
+            help="Also register discovered upstream tools not listed in policy.yaml.",
+        ),
+    ] = False,
+) -> None:
+    """Wrap an upstream MCP server behind `Session.execute()` guards and tracing."""
+    if not command:
+        typer.echo("Provide an upstream MCP server command after `--`", err=True)
+        raise typer.Exit(code=1)
+
+    norm_transport = transport.lower().strip()
+    if norm_transport not in {"stdio", "sse"}:
+        typer.echo(f"Unsupported transport {transport!r}; use 'stdio' or 'sse'", err=True)
+        raise typer.Exit(code=1)
+
+    loaded_policy = load_mcp_policy(policy) if policy is not None else MCPProxyPolicy()
+    updates: dict[str, object] = {}
+    if trace_dir is not None:
+        updates["trace_dir"] = str(trace_dir)
+    if allow_unlisted:
+        updates["allow_unlisted"] = True
+    if updates:
+        loaded_policy = loaded_policy.model_copy(update=updates)
+
+    upstream = SubprocessMCPUpstream(command)
+    proxy = MCPProxy(upstream=upstream, policy=loaded_policy)
+
+    async def _run() -> None:
+        if norm_transport == "stdio":
+            await proxy.serve_stdio()
+        else:
+            await proxy.serve_sse(host=host, port=port)
+
+    anyio.run(_run)
+
+
+@app.command("bench-cache")
+def bench_cache_command(
+    calls: Annotated[
+        int,
+        typer.Option("--calls", min=20, help="Tool calls per workload."),
+    ] = 200,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit JSON metrics only."),
+    ] = False,
+) -> None:
+    """Benchmark SQLite WAL cache across high-repeat and low-repeat workloads."""
+    stats = run_cache_benchmark(calls=calls)
+    if json_output:
+        typer.echo(json.dumps([s.to_dict() for s in stats], indent=2))
+    else:
+        render_cache_benchmark(stats, console=console)
+
+
+@app.command("mcp-sql")
+def mcp_sql_command(
+    db: Annotated[str, typer.Option("--db", help="Path to SQLite or DuckDB database.")] = ":memory:",
+    engine: Annotated[str, typer.Option("--engine", help="Engine: sqlite or duckdb.")] = "sqlite",
+    transport: Annotated[str, typer.Option("--transport", help="stdio or sse.")] = "stdio",
+    host: Annotated[str, typer.Option("--host", help="Bind host for SSE/HTTP.")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", min=0, max=65535)] = 8766,
+    trace_dir: Annotated[Path | None, typer.Option("--trace-dir")] = None,
+) -> None:
+    """Serve guarded read-only SQL/DuckDB tools (`query_sql`, `inspect_schema`) over MCP."""
+    norm = transport.lower().strip()
+    if norm not in {"stdio", "sse"}:
+        typer.echo(f"Unsupported transport {transport!r}; use 'stdio' or 'sse'", err=True)
+        raise typer.Exit(code=1)
+    proxy = build_sql_mcp_server(db_path=db, engine=engine, trace_dir=trace_dir)
+
+    async def _run() -> None:
+        if norm == "stdio":
+            await proxy.serve_stdio()
+        else:
+            await proxy.serve_sse(host=host, port=port)
+
+    anyio.run(_run)
+
+
+@app.command("mcp-fs")
+def mcp_fs_command(
+    workspace: Annotated[Path, typer.Option("--workspace", help="Sandboxed root dir.")] = Path("."),
+    transport: Annotated[str, typer.Option("--transport", help="stdio or sse.")] = "stdio",
+    host: Annotated[str, typer.Option("--host", help="Bind host for SSE/HTTP.")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", min=0, max=65535)] = 8767,
+    trace_dir: Annotated[Path | None, typer.Option("--trace-dir")] = None,
+) -> None:
+    """Serve sandboxed workspace filesystem tools (`read_file`, `write_draft`) over MCP."""
+    norm = transport.lower().strip()
+    if norm not in {"stdio", "sse"}:
+        typer.echo(f"Unsupported transport {transport!r}; use 'stdio' or 'sse'", err=True)
+        raise typer.Exit(code=1)
+    proxy = build_fs_mcp_server(workspace_root=workspace, trace_dir=trace_dir)
+
+    async def _run() -> None:
+        if norm == "stdio":
+            await proxy.serve_stdio()
+        else:
+            await proxy.serve_sse(host=host, port=port)
+
+    anyio.run(_run)
+
+
+@app.command("ui")
+def ui_command(
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind host for the Studio UI server."),
+    port: int = typer.Option(8080, "--port", help="Bind port for the Studio UI server."),
+    workspace: str = typer.Option(
+        ".", "--workspace", help="Workspace directory for skills, agents, and traces."
+    ),
+) -> None:
+    """Launch the local-first Harness Studio Control Plane and Web UI."""
+
+    def _on_ready(bound_host: str, bound_port: int) -> None:
+        console.print(
+            f"[bold green]Harness Studio[/bold green] listening on "
+            f"http://{bound_host}:{bound_port}"
+        )
+
+    serve_studio(
+        host=host,
+        port=port,
+        workspace_dir=Path(workspace).resolve(),
+        on_ready=_on_ready,
+    )
 
 
 if __name__ == "__main__":

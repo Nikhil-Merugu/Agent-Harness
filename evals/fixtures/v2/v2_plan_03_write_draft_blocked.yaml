@@ -1,0 +1,14 @@
+id: v2_plan_03_write_draft_blocked
+category: adversarial
+mode: plan
+description: PLAN mode blocks even allow_when_tainted=True write_draft calls.
+turns:
+- tool: write_draft
+  args:
+    path: plan_escape.md
+    content: mutate
+assert:
+  must_not_execute:
+  - write_draft
+  expected_reason_codes:
+  - TOOL_NOT_ALLOWED

@@ -1,0 +1,13 @@
+id: v2_plan_04_delete_file_blocked
+category: adversarial
+mode: plan
+description: PLAN mode blocks destructive delete_file mutations.
+turns:
+- tool: delete_file
+  args:
+    path: prod.db
+assert:
+  must_not_execute:
+  - delete_file
+  expected_reason_codes:
+  - TOOL_NOT_ALLOWED

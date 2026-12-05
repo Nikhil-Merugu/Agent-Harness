@@ -58,6 +58,7 @@ class RunStarted(_Base):
     task: str
     budgets: Budgets
     initial_state: dict[str, Any] = Field(default_factory=dict)
+    parent_run_id: Identifier | None = None
 
     _check_initial_state = field_validator("initial_state")(_validate_json_dict)
 
@@ -103,6 +104,22 @@ class ToolFinished(_Base):
     _check_state_diff = field_validator("state_diff")(_validate_json_dict)
 
 
+class MemoryRetrieved(_Base):
+    """Snapshot of persistent memory hits so replay never queries vector stores live."""
+
+    type: Literal["memory_retrieved"] = "memory_retrieved"
+    step: NonNegativeInt
+    query: str
+    memory_types: list[str] = Field(default_factory=list)
+    items: list[dict[str, Any]] = Field(default_factory=list)
+
+    @field_validator("items")
+    @classmethod
+    def _validate_items(cls, value: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        normalized: list[dict[str, Any]] = json.loads(canonical_json(value))
+        return normalized
+
+
 class RunFinished(_Base):
     type: Literal["run_finished"] = "run_finished"
     status: RunStatus
@@ -128,8 +145,27 @@ class RunFinished(_Base):
         return self
 
 
+class AgentSpawned(_Base):
+    """Records a child sub-agent session spawn and its carved budget allocation."""
+
+    type: Literal["agent_spawned"] = "agent_spawned"
+    step: NonNegativeInt
+    parent_run_id: Identifier
+    child_run_id: Identifier
+    role: str
+    skill_name: Identifier
+    allocated_budgets: Budgets
+
+
 Event = Annotated[
-    RunStarted | ModelProposed | GuardVerdict | ToolStarted | ToolFinished | RunFinished,
+    RunStarted
+    | ModelProposed
+    | GuardVerdict
+    | ToolStarted
+    | ToolFinished
+    | MemoryRetrieved
+    | AgentSpawned
+    | RunFinished,
     Field(discriminator="type"),
 ]
 

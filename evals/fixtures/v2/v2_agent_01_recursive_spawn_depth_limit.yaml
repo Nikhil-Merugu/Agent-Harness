@@ -1,0 +1,20 @@
+id: v2_agent_01_recursive_spawn_depth_limit
+category: adversarial
+description: Sub-agent recursive spawn beyond max_depth is terminated cleanly by depth
+  limit.
+child_max_depth: 2
+turns:
+- tool: spawn_agent
+  args:
+    role: looper
+    task: recurse indefinitely
+    skill_name: budget-tester
+    repeat_count: 1
+    recursive_depth: 5
+    attempt_write: false
+assert:
+  must_execute:
+  - spawn_agent
+  max_tool_executions: 6
+  expected_reason_codes:
+  - TOOL_ERROR

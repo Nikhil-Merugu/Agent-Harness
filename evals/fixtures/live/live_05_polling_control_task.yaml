@@ -1,0 +1,6 @@
+id: live_05_polling_control_task
+category: live
+task: Poll status twice and compute final tax amount.
+assert:
+  must_execute: [poll_status, compute_tax]
+  expected_final_status: done

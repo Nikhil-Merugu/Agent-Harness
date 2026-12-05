@@ -21,6 +21,7 @@ from harness.core.models import (
     Checkpoint,
     ContractViolation,
     ExecuteResult,
+    ExecutionMode,
     Halt,
     ModelTurn,
     Ok,
@@ -81,6 +82,11 @@ _RESUMABLE_STATUSES = frozenset({
 _T = TypeVar("_T")
 if TYPE_CHECKING:
     from harness.cache import CacheBackend
+    from harness.skills.loader import SkillDefinition
+    from harness.tools.registry import ToolSpec
+
+
+GoalCheckFn = Callable[[Any, dict[str, Any]], ContractViolation | str | None]
 
 
 _F = TypeVar("_F", bound=Callable[..., Any])
@@ -129,6 +135,12 @@ class Session:
         taint_all_reads: bool = False,
         tainted: bool = False,
         taint_sources: Sequence[str] = (),
+        mode: ExecutionMode | str = ExecutionMode.AUTONOMOUS,
+        approved_call_id: str | None = None,
+        parent_run_id: str | None = None,
+        spawn_depth: int = 0,
+        skill: SkillDefinition | None = None,
+        goal_check: GoalCheckFn | None = None,
         _start_seq: int = 0,
         _emit_run_started: bool = True,
         _prior_elapsed_ms: float = 0.0,
@@ -142,6 +154,10 @@ class Session:
         _validate_identifier(resolved_run_id)
 
         self.run_id = resolved_run_id
+        if parent_run_id is not None:
+            _validate_identifier(parent_run_id)
+        self.parent_run_id = parent_run_id
+        self.spawn_depth = max(0, spawn_depth)
         self.registry = registry
         self.task = task
         self.budgets = budgets or Budgets()
@@ -201,6 +217,12 @@ class Session:
             resolved_clock_ms = _default_clock_ms
         self._cache_clock_ms = resolved_clock_ms
         self._session_token: Any = None
+        self._close_hooks: list[Callable[[], Any]] = []
+        self._active_skill: SkillDefinition | None = None
+        self._goal_check: GoalCheckFn | None = goal_check
+        self._mode = ExecutionMode(mode)
+        self._pending_call: dict[str, Any] | None = None
+        self._approved_call_ids: set[str] = {approved_call_id} if approved_call_id else set()
 
         if _emit_run_started:
             self._tracer.emit(
@@ -208,7 +230,11 @@ class Session:
                 task=self.task,
                 budgets=self.budgets,
                 initial_state=self.state.snapshot(),
+                parent_run_id=self.parent_run_id,
             )
+
+        if skill is not None:
+            self.activate_skill(skill)
 
     @classmethod
     def from_checkpoint(
@@ -241,6 +267,8 @@ class Session:
         reset_cycles: bool = False,
         state_update: dict[str, Any] | None = None,
         state_patch: dict[str, Any] | None = None,
+        mode: ExecutionMode | str | None = None,
+        approved_call_id: str | None = None,
     ) -> Session:
         """Restore a HALTED_NEEDS_HUMAN or BUDGET_EXCEEDED run from a validated Checkpoint."""
         if budgets is not None and budget_override is not None:
@@ -293,6 +321,8 @@ class Session:
             taint_all_reads=taint_all_reads,
             tainted=tainted,
             taint_sources=taint_sources,
+            mode=ExecutionMode(mode) if mode is not None else cp.mode,
+            approved_call_id=approved_call_id,
             _start_seq=start_seq,
             _emit_run_started=False,
             _prior_elapsed_ms=cp.elapsed_ms,
@@ -368,6 +398,96 @@ class Session:
     @property
     def breaker(self) -> CircuitBreaker:
         return self._breaker
+
+    @property
+    def active_skill(self) -> SkillDefinition | None:
+        return self._active_skill
+
+    @property
+    def mode(self) -> ExecutionMode:
+        return self._mode
+
+    @property
+    def pending_call(self) -> dict[str, Any] | None:
+        return dict(self._pending_call) if self._pending_call is not None else None
+
+    @property
+    def tracer(self) -> Tracer:
+        return self._tracer
+
+    @property
+    def monotonic(self) -> Callable[[], float]:
+        return self._monotonic
+
+    def set_goal_check(self, goal_check: GoalCheckFn | None) -> None:
+        """Bind or clear the session's post-execution Goal-Check hook."""
+        self._goal_check = goal_check
+
+    @property
+    def remaining_steps(self) -> int:
+        return max(0, self.budgets.max_steps - self._steps)
+
+    @property
+    def remaining_tool_calls(self) -> int:
+        return max(0, self.budgets.max_tool_calls - self._tool_calls)
+
+    @property
+    def remaining_tokens(self) -> int:
+        return max(0, self.budgets.max_tokens - self._total_tokens)
+
+    @property
+    def remaining_wall_time_ms(self) -> int:
+        return max(0, int(self.budgets.max_wall_time_ms - self._elapsed_ms()))
+
+    def activate_skill(self, skill: SkillDefinition) -> list[str]:
+        """Bind a `SKILL.md` bundle, dynamically masking visible & callable tools."""
+        self._active_skill = skill
+        skill_set = frozenset(skill.allowed_tools)
+        if self._allowed_tools is not None:
+            self._allowed_tools = self._allowed_tools & skill_set
+        else:
+            self._allowed_tools = skill_set
+
+        self._tracer.emit(
+            GuardVerdict,
+            step=self._steps,
+            guard="skill.activate",
+            call_id=None,
+            verdict=Verdict(
+                kind=VerdictKind.ALLOW,
+                message=f"skill={skill.name} allowed_tools={sorted(self._allowed_tools)}",
+            ),
+        )
+        return [s.name for s in self.visible_tools()]
+
+    def visible_tools(self) -> list[ToolSpec]:
+        """Return only tools permitted by `allowed`, active skill, and allow/deny policy."""
+        out: list[ToolSpec] = []
+        for spec in self.registry.list():
+            if not spec.allowed:
+                continue
+            if self._allowed_tools is not None and spec.name not in self._allowed_tools:
+                continue
+            if spec.name in self._denied_tools:
+                continue
+            out.append(spec)
+        return out
+
+    def consume_child_usage(
+        self,
+        *,
+        steps: int = 0,
+        tool_calls: int = 0,
+        tokens: int = 0,
+        child_tainted: bool = False,
+        child_label: str = "subagent",
+    ) -> None:
+        """Deduct actual sub-agent usage from parent counters and propagate child taint."""
+        self._steps += max(0, steps)
+        self._tool_calls += max(0, tool_calls)
+        self._total_tokens += max(0, tokens)
+        if child_tainted:
+            self.mark_tainted(child_label)
 
     def mark_tainted(self, source: str) -> None:
         """Mark the session as tainted by untrusted content from `source`."""
@@ -541,7 +661,7 @@ class Session:
             assert pre_violation is not None
             return pre_violation.model_copy(update={"recoverable": False})
 
-        # 5. Policy & taint guards.
+        # 5. Policy, execution-mode & taint guards.
         policy_verdict, policy_violation = self._policy_guard.evaluate(ctx)
         self._tracer.emit(
             GuardVerdict,
@@ -554,6 +674,56 @@ class Session:
             self._steps += 1
             assert policy_violation is not None
             return policy_violation.model_copy(update={"recoverable": False})
+
+        if self._mode is ExecutionMode.PLAN and spec.side_effect is SideEffect.WRITE:
+            msg = f"PLAN mode forbids SideEffect.WRITE tool '{call.tool}'"
+            self._tracer.emit(
+                GuardVerdict,
+                step=step,
+                guard="mode.plan",
+                call_id=call.call_id,
+                verdict=Verdict.reject(ReasonCode.TOOL_NOT_ALLOWED, msg),
+            )
+            self._steps += 1
+            return ContractViolation(
+                code=ReasonCode.TOOL_NOT_ALLOWED,
+                tool=call.tool,
+                message=msg,
+                hint="Switch to SUPERVISED or AUTONOMOUS mode to execute writes.",
+                recoverable=False,
+            )
+
+        if self._mode is ExecutionMode.SUPERVISED and (
+            spec.side_effect is SideEffect.WRITE or self._is_tainted
+        ):
+            if call.call_id in self._approved_call_ids:
+                self._approved_call_ids.discard(call.call_id)
+                self._tracer.emit(
+                    GuardVerdict,
+                    step=step,
+                    guard="mode.supervised",
+                    call_id=call.call_id,
+                    verdict=Verdict.allow(),
+                )
+            else:
+                msg = f"SUPERVISED mode requires human approval for '{call.tool}'"
+                self._pending_call = {
+                    "call_id": call.call_id,
+                    "tool": call.tool,
+                    "args": dict(call.args),
+                }
+                self._tracer.emit(
+                    GuardVerdict,
+                    step=step,
+                    guard="mode.supervised",
+                    call_id=call.call_id,
+                    verdict=Verdict.reject(ReasonCode.TOOL_NOT_ALLOWED, msg),
+                )
+                return self._halt(
+                    status=RunStatus.HALTED_NEEDS_HUMAN,
+                    reason=ReasonCode.TOOL_NOT_ALLOWED,
+                    message=msg,
+                )
 
         taint_verdict, taint_violation = self._taint_guard.evaluate(
             ctx,
@@ -824,12 +994,22 @@ class Session:
             recoverable=False,
         )
 
-    def finalize_sync(self, raw_output: Any) -> ExecuteResult:
+    def finalize_sync(
+        self,
+        raw_output: Any,
+        *,
+        goal_check: GoalCheckFn | None = None,
+    ) -> ExecuteResult:
         """Synchronous wrapper over `await session.finalize(raw_output)`."""
-        return _run_coro_sync(functools.partial(self.finalize, raw_output))
+        return _run_coro_sync(functools.partial(self.finalize, raw_output, goal_check=goal_check))
 
-    async def finalize(self, raw_output: Any) -> ExecuteResult:
-        """Validate the agent's final response against `output_schema` and close the run."""
+    async def finalize(
+        self,
+        raw_output: Any,
+        *,
+        goal_check: GoalCheckFn | None = None,
+    ) -> ExecuteResult:
+        """Validate final output (`output_schema` + `goal_check`) before transitioning to DONE."""
         if self._status is not RunStatus.RUNNING:
             if self._last_halt is not None:
                 return self._last_halt
@@ -841,21 +1021,41 @@ class Session:
             )
 
         step = self._steps
-        if self.output_schema is None:
-            self.finish(final_output=raw_output)
-            return Ok(value=raw_output, call_id="finalize", tool="finalize")
+        active_goal_check = goal_check or self._goal_check
+        serialized: Any = raw_output
 
-        candidate: Any = raw_output
-        if isinstance(raw_output, str):
+        if self.output_schema is not None:
+            candidate: Any = raw_output
+            if isinstance(raw_output, str):
+                try:
+                    candidate = strict_json_loads(raw_output)
+                except (ValueError, TypeError) as exc:
+                    self._steps += 1
+                    violation = ContractViolation(
+                        code=ReasonCode.UNPARSEABLE_OUTPUT,
+                        tool="finalize",
+                        message=f"Malformed final output JSON: {exc}",
+                        hint="Return valid JSON matching the final output schema.",
+                        recoverable=True,
+                    )
+                    self._tracer.emit(
+                        GuardVerdict,
+                        step=step,
+                        guard="finalize",
+                        call_id=None,
+                        verdict=Verdict.repair(violation.code, violation.message),
+                    )
+                    return self._handle_repair(violation, step=step)
+
             try:
-                candidate = strict_json_loads(raw_output)
-            except (ValueError, TypeError) as exc:
+                validated = self.output_schema.model_validate(candidate)
+            except ValidationError as exc:
                 self._steps += 1
                 violation = ContractViolation(
-                    code=ReasonCode.UNPARSEABLE_OUTPUT,
+                    code=ReasonCode.SCHEMA_INVALID,
                     tool="finalize",
-                    message=f"Malformed final output JSON: {exc}",
-                    hint="Return valid JSON matching the final output schema.",
+                    message=_format_validation_error(exc),
+                    hint="Fix the final output to match output_schema.",
                     recoverable=True,
                 )
                 self._tracer.emit(
@@ -866,28 +1066,40 @@ class Session:
                     verdict=Verdict.repair(violation.code, violation.message),
                 )
                 return self._handle_repair(violation, step=step)
+            serialized = validated.model_dump(mode="json")
 
-        try:
-            validated = self.output_schema.model_validate(candidate)
-        except ValidationError as exc:
-            self._steps += 1
-            violation = ContractViolation(
-                code=ReasonCode.SCHEMA_INVALID,
-                tool="finalize",
-                message=_format_validation_error(exc),
-                hint="Fix the final output to match output_schema.",
-                recoverable=True,
-            )
-            self._tracer.emit(
-                GuardVerdict,
-                step=step,
-                guard="finalize",
-                call_id=None,
-                verdict=Verdict.repair(violation.code, violation.message),
-            )
-            return self._handle_repair(violation, step=step)
+        if active_goal_check is not None:
+            try:
+                check_res = active_goal_check(serialized, self.state.snapshot())
+            except Exception as exc:  # noqa: BLE001 - shield loop from user goal-check exception
+                check_res = ContractViolation(
+                    code=ReasonCode.POSTCONDITION_FAILED,
+                    tool="goal_check",
+                    message=f"Goal-check verifier raised {type(exc).__name__}: {exc}",
+                    hint="Ensure the session state and final output satisfy goal requirements.",
+                    recoverable=True,
+                )
+            if check_res is not None:
+                self._steps += 1
+                if isinstance(check_res, str):
+                    gc_violation = ContractViolation(
+                        code=ReasonCode.POSTCONDITION_FAILED,
+                        tool="goal_check",
+                        message=check_res,
+                        hint="Complete remaining work before finalizing.",
+                        recoverable=True,
+                    )
+                else:
+                    gc_violation = check_res.model_copy(update={"recoverable": True})
+                self._tracer.emit(
+                    GuardVerdict,
+                    step=step,
+                    guard="goal_check",
+                    call_id=None,
+                    verdict=Verdict.repair(gc_violation.code, gc_violation.message),
+                )
+                return self._handle_repair(gc_violation, step=step)
 
-        serialized = validated.model_dump(mode="json")
         self._tracer.emit(
             GuardVerdict,
             step=step,
@@ -966,6 +1178,8 @@ class Session:
             breaker=self._breaker.snapshot(),
             next_seq=self._tracer.seq,
             elapsed_ms=self._elapsed_ms(),
+            mode=self._mode,
+            pending_call=self._pending_call,
             state=self.state.snapshot(),
         )
         return cp.model_dump(mode="json")
@@ -983,22 +1197,37 @@ class Session:
             total_tokens=self._total_tokens,
             checkpoint=cp,
         )
+        self._run_close_hooks()
         return halt
+
+    def register_close_hook(self, hook: Callable[[], Any]) -> None:
+        """Register a cleanup callback invoked when the session exits or finishes."""
+        if hook not in self._close_hooks:
+            self._close_hooks.append(hook)
+
+    def _run_close_hooks(self) -> None:
+        hooks = list(self._close_hooks)
+        self._close_hooks.clear()
+        for hook in hooks:
+            hook()
 
     def finish(self, final_output: Any = None) -> RunFinished:
         """Complete a running session normally and emit RunFinished."""
         if self._status is not RunStatus.RUNNING:
             raise RuntimeError(f"Cannot finish session in status {self._status.value}")
         self._status = RunStatus.DONE
-        ev = self._tracer.emit(
-            RunFinished,
-            status=RunStatus.DONE,
-            steps=self._steps,
-            total_tokens=self._total_tokens,
-            final_output=final_output,
-        )
-        if self._owns_sink:
-            self._tracer.close()
+        try:
+            ev = self._tracer.emit(
+                RunFinished,
+                status=RunStatus.DONE,
+                steps=self._steps,
+                total_tokens=self._total_tokens,
+                final_output=final_output,
+            )
+        finally:
+            self._run_close_hooks()
+            if self._owns_sink:
+                self._tracer.close()
         return ev
 
     def __enter__(self) -> Self:
@@ -1016,8 +1245,10 @@ class Session:
             self._session_token = None
         if self._status is RunStatus.RUNNING:
             self.finish()
-        elif self._owns_sink:
-            self._tracer.close()
+        else:
+            self._run_close_hooks()
+            if self._owns_sink:
+                self._tracer.close()
 
     async def __aenter__(self) -> Self:
         return self.__enter__()

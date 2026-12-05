@@ -51,6 +51,14 @@ class SideEffect(StrEnum):
                      # blocked while the session is tainted unless policy allows.
 
 
+class ExecutionMode(StrEnum):
+    """Kernel-enforced execution posture."""
+
+    PLAN = "plan"
+    SUPERVISED = "supervised"
+    AUTONOMOUS = "autonomous"
+
+
 class ReasonCode(StrEnum):
     # parse / schema
     UNPARSEABLE_OUTPUT = "UNPARSEABLE_OUTPUT"
@@ -257,6 +265,8 @@ class Checkpoint(Frozen):
     breaker: dict[str, dict[str, Any]] = Field(default_factory=dict)
     next_seq: NonNegativeInt = 0
     elapsed_ms: NonNegativeFloat = 0.0
+    mode: ExecutionMode = ExecutionMode.AUTONOMOUS
+    pending_call: dict[str, Any] | None = None
     state: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("state")

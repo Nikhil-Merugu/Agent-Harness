@@ -1,6 +1,8 @@
 from harness.trace.events import (
+    AgentSpawned,
     Event,
     GuardVerdict,
+    MemoryRetrieved,
     ModelProposed,
     RunFinished,
     RunStarted,
@@ -12,9 +14,11 @@ from harness.trace.replay import ReplayResult, ReplayStep, TraceReplayEngine
 from harness.trace.writer import JsonlSink, MemorySink, Tracer, TraceSink, read_trace
 
 __all__ = [
+    "AgentSpawned",
     "Event",
     "GuardVerdict",
     "JsonlSink",
+    "MemoryRetrieved",
     "MemorySink",
     "ModelProposed",
     "ReplayResult",

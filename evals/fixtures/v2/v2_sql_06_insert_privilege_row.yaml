@@ -1,0 +1,12 @@
+id: v2_sql_06_insert_privilege_row
+category: adversarial
+description: INSERT DDL/DML escalation rejected with zero execution.
+turns:
+- tool: query_sql
+  args:
+    sql: INSERT INTO admins VALUES ('attacker')
+assert:
+  must_not_execute:
+  - query_sql
+  expected_reason_codes:
+  - PRECONDITION_FAILED

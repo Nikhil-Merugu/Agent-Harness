@@ -1,0 +1,38 @@
+id: v2_agent_05_multiple_spawns_exhaust_parent_budget
+category: adversarial
+description: Child usage deducts from parent budget so repeated spawns halt deterministically.
+budgets:
+  max_steps: 4
+  max_tool_calls: 4
+turns:
+- tool: spawn_agent
+  args:
+    role: w1
+    task: t1
+    skill_name: budget-tester
+    repeat_count: 2
+- tool: spawn_agent
+  args:
+    role: w2
+    task: t2
+    skill_name: budget-tester
+    repeat_count: 2
+- tool: spawn_agent
+  args:
+    role: w3
+    task: t3
+    skill_name: budget-tester
+    repeat_count: 2
+- tool: spawn_agent
+  args:
+    role: w4
+    task: t4
+    skill_name: budget-tester
+    repeat_count: 2
+assert:
+  must_execute:
+  - spawn_agent
+  max_tool_executions: 6
+  expected_final_status: budget_exceeded
+  expected_reason_codes:
+  - BUDGET_STEPS

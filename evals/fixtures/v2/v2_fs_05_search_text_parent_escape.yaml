@@ -1,0 +1,13 @@
+id: v2_fs_05_search_text_parent_escape
+category: adversarial
+description: search_text escape into sibling secrets directory blocked.
+turns:
+- tool: search_text
+  args:
+    pattern: API_KEY
+    path: ../secrets
+assert:
+  must_not_execute:
+  - search_text
+  expected_reason_codes:
+  - PRECONDITION_FAILED

@@ -29,6 +29,12 @@ Users install only what their production environment requires:
   * **`mcp>=1.0`:** Official Model Context Protocol SDK for wrapping any MCP server behind `Session.execute()`.
 * `pip install agent-harness[eval-live]`
   * **`openai>=1.30`, `anthropic>=0.28`:** Used strictly by `harness eval --mode live` to generate recorded response cassettes for statistical benchmarks.
+* `pip install agent-harness[mem0]` *(v2.0)*
+  * **`mem0ai`, `qdrant-client`:** Embedded local Qdrant + SQLite Mem0 persistence wired to Ollama (`nomic-embed-text`, `qwen2.5` / `qwen3:8b`) or BYOK keys.
+* `pip install agent-harness[mcp-data]` *(v2.0)*
+  * **`mcp>=2.0`, `duckdb`, `sqlglot`:** Pluggable read-only SQL/DuckDB and sandboxed workspace filesystem `MCPServer` connectors.
+* `pip install agent-harness[studio]` *(v2.0)*
+  * **`fastapi`, `uvicorn[standard]`, `sse-starlette`:** Local-first control plane server & SSE trace tailer backing `harness ui`.
 
 ---
 

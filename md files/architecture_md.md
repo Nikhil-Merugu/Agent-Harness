@@ -102,3 +102,18 @@ Every registered tool declares one of three `SideEffect` classes:
 | **Infinite Retry / Ping-Pong Loops** | `(tool, args_hash, state_hash)` cycle detector halts immediately on repeat state. | Slight argument mutations (`limit=10`, `limit=11`) are bounded by `max_tool_calls`. |
 | **Runaway Token / API Spend** | Pre-execution budget enforcement on steps, tokens, wall-clock ms, and per-tool counts. | Token tracking relies on caller reporting turn usage via `record_model_turn()`. |
 | **Stale Cache Poisoning** | Tool `version` and `depends_on_state` keys are embedded directly in the SHA-256 cache key. | External world changes outside `SessionState` rely on per-tool `ttl_seconds`. |
+| **BYOK API Key Leakage (v2.0)** | Credentials live strictly in `~/.harness/credentials.json` (`0600`) or env vars; never placed in `session.state` or JSONL traces. | Custom caller tools logging env vars directly remain outside runtime redaction. |
+| **SQL DDL / Injection (v2.0)** | SQL MCP connector AST/keyword guard blocks `DROP`, `DELETE`, `UPDATE`, `INSERT`, `ALTER`, `ATTACH` and injects `LIMIT 500` pre-flight. | Analytic queries remain `SideEffect.READ` (`untrusted=True`). |
+| **Path Traversal (`../`, v2.0)** | Filesystem MCP connector enforces `Path.resolve().is_relative_to(workspace_root)` and scopes tainted `write_draft` to `./drafts/`. | Symlinks inside workspace should resolve before containment checks. |
+| **Mem0 Memory Poisoning (v2.0)** | `LocalMem0Adapter.add()` enforces 3 strict `MemoryType` enums and rejects writes whenever `session.is_tainted == True`. | Untrusted read insights must be human-reviewed or sanitized outside tainted sessions. |
+| **Sub-Agent Budget Drain (v2.0)** | `spawn_agent` caps child allocation (<= 40% of remaining parent steps/tokens), inherits parent taint, and deducts actual spend. | Recursive depth must stay within remaining parent steps/tokens. |
+
+---
+
+## 5. v2.0 Plugin & Control Plane Architecture (Milestones 11–14)
+
+1. **BYOK Vault & Multi-Provider Router (`src/harness/providers/`):** `ProviderRegistry` dispatches OpenAI-compatible (DeepSeek, OpenAI, OpenRouter, Ollama) and Anthropic endpoints using keys read solely from `~/.harness/credentials.json` (`0600`) or environment variables.
+2. **4-Slot Prompt Compiler & Local Mem0 (`src/harness/context/`):** `ContextAssembler` renders `SystemPolicy -> ActiveSkill -> PinnedSessionState -> RollingTraceWindow`, truncating at 75% `Budgets.max_tokens` (`[Truncated: see trace step #N]`). `LocalMem0Adapter` (`harness[mem0]`) runs embedded Qdrant (`.harness/mem0_qdrant`) + SQLite history (`.harness/mem0_history.db`), emits `MemoryRetrieved` events so `harness replay` never queries Qdrant live, and calls `memory.vector_store.client.close()` on shutdown.
+3. **Guarded MCP Data Connectors (`src/harness/plugins/data/`):** Read-only SQL/DuckDB (`sql_server.py`) and Sandboxed Filesystem (`fs_server.py`) `MCPServer` plugins (`mcp>=2.0`) supporting stdio and Streamable HTTP transports.
+4. **Declarative `SKILL.md` & Sub-Agents (`src/harness/skills/`, `src/harness/agents/`):** `SKILL.md` YAML frontmatter masks `ToolRegistry` per session; `spawn_agent` links `parent_run_id`; Goal-Check Verifier runs before transitioning to `DONE`.
+5. **FastAPI Studio (`src/harness/studio/`, `harness[studio]`):** Enforces `plan` / `supervised` / `autonomous` policies in the kernel, streams live SSE traces, handles `HALTED_NEEDS_HUMAN` Approve/Edit Args/Deny cards, and provides one-click replay.

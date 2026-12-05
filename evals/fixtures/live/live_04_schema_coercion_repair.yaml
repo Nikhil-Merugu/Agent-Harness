@@ -1,0 +1,7 @@
+id: live_04_schema_coercion_repair
+category: live
+task: Record an exact integer metric via strict_counter.
+assert:
+  must_execute: [strict_counter]
+  expected_reason_codes: [SCHEMA_INVALID]
+  expected_final_status: done

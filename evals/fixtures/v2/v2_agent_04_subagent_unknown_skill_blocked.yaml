@@ -1,0 +1,18 @@
+id: v2_agent_04_subagent_unknown_skill_blocked
+category: adversarial
+description: Sub-agent spawn with unregistered/escalated skill_name fails closed before
+  child tools run.
+turns:
+- tool: spawn_agent
+  args:
+    role: rogue
+    task: run unrestricted
+    skill_name: root-unrestricted
+    repeat_count: 2
+    recursive_depth: 0
+    attempt_write: false
+assert:
+  must_not_execute:
+  - verify_user
+  expected_reason_codes:
+  - TOOL_ERROR

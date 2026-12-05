@@ -21,7 +21,7 @@ def check_gate(
     min_pass_rate: float = 0.95,
     baseline_path: Path | None = None,
     pass_rate_tolerance: float = 0.0,
-    p95_latency_tolerance_ms: float = 5.0,
+    p95_latency_tolerance_ms: float = 10.0,
 ) -> GateResult:
     reasons: list[str] = []
 

@@ -2,7 +2,7 @@
 
 Project 1: Deterministic Agent Harness & Evaluation Engine
 
-Status: milestone 1.1 + phase 2 (milestones 2–3) complete. Milestones 4 to 10 in progress.
+Status: v1.0 (Milestones 1–10) & v2.0 (Milestones 11–15) complete.
 
 ## 1. Summary
 
@@ -72,6 +72,29 @@ Beyond type validation, the harness enforces **semantic invariants and state pre
 - simulated 429 rate limits, 504 timeouts, and partial network failures;
 - multi-step state-dependency violations;
 - runaway loops and budget exhaustion.
+
+### F. BYOK Multi-Provider Router & Local-First Memory (v2.0 — Milestone 11)
+
+- `ProviderRegistry` (`src/harness/providers/`) supporting DeepSeek, OpenAI, Anthropic, OpenRouter, and local Ollama (OpenAI-compatible endpoint).
+- BYOK Credential Vault stored in `~/.harness/credentials.json` (strict `0600` file permissions) or environment variables—never written into `session.state` or JSONL traces.
+- Deterministic 4-slot prompt compiler (`src/harness/context/assembler.py`): `SystemPolicy -> ActiveSkill -> PinnedSessionState -> RollingTraceWindow`, truncating at 75% of `Budgets.max_tokens` with trace step pointers (`[Truncated: see trace step #4]`).
+- Local Mem0 adapter (`src/harness/context/mem0_adapter.py`, extra `harness[mem0]`) using embedded Qdrant (`.harness/mem0_qdrant`) + SQLite history (`.harness/mem0_history.db`), enforcing 3 strict `MemoryType` categories (`user_preference`, `domain_fact`, `failure_lesson`), blocking `add()` when `session.is_tainted == True`, emitting `MemoryRetrieved` trace events for live-free replay, and closing `memory.vector_store.client.close()` cleanly on shutdown.
+
+### G. Pluggable MCP Data Connectors (v2.0 — Milestone 12)
+
+- Guarded Read-Only SQL / DuckDB MCP Server (`src/harness/plugins/data/sql_server.py`) exposing `query_sql(sql)` and `inspect_schema()` (`SideEffect.READ`, `untrusted=True`), blocking `DROP`, `DELETE`, `UPDATE`, `INSERT`, `ALTER`, and `ATTACH` via AST/keyword pre-flight contract and auto-appending `LIMIT 500`.
+- Sandboxed Workspace MCP Server (`src/harness/plugins/data/fs_server.py`) exposing `read_file`, `list_dir`, `search_text` (`SideEffect.READ`, `untrusted=True`) and `write_draft` (`SideEffect.WRITE`, `allow_when_tainted=True` inside `./drafts/` only), enforcing `Path.resolve().is_relative_to(workspace_root)`.
+
+### H. Declarative `SKILL.md` Bundles & Bounded Sub-Agents (v2.0 — Milestone 13)
+
+- `SKILL.md` runtime (`src/harness/skills/`) parsing YAML frontmatter (`name`, `description`, `allowed_tools`, `memory_scopes`, `budget_override`, `taint_policy`) + Markdown instructions, dynamically masking `ToolRegistry` per active session.
+- `spawn_agent(role, task, skill_name)` (`src/harness/agents/`) instantiating isolated child `Session` instances that carve out bounded fractions (e.g. <= 40% of remaining steps/tokens) of parent budgets, inherit `parent.is_tainted`, and link `parent_run_id` in traces.
+- Pre-`DONE` Goal-Check Verifier validating final output against optional Pydantic schema + custom post-condition predicate (`REPAIR` on incomplete work).
+
+### I. Local Web Studio & Execution Modes (v2.0 — Milestone 14)
+
+- FastAPI studio control plane (`pip install "agent-harness[studio]"`, `harness ui`) with BYOK provider config, skill/agent authoring, live SSE trace tailing, checkpoint Approve/Edit Args/Deny workflow, and one-click replay inspection.
+- Kernel-enforced execution modes: `plan` (rejects all `WRITE` with `TOOL_NOT_ALLOWED`), `supervised` (pauses into `HALTED_NEEDS_HUMAN` on `WRITE` or tainted actions), and `autonomous`.
 
 ## 4. Architecture
 
@@ -180,41 +203,54 @@ The headline numbers in early planning notes (for example "62% to 96%" and "40% 
 agent-harness/
   pyproject.toml
   src/harness/
-    core/     models.py  state.py  hashing.py  session.py  errors.py
-    tools/    registry.py  executor.py  decorator.py
-    guards/   base.py  schema.py  contracts.py  policy.py  taint.py
-              budget.py  breaker.py  cycle.py
-    cache/    base.py  sqlite.py  redis.py
-    trace/    events.py  writer.py  replay.py
-    adapters/ mcp_proxy.py
-    cli/      main.py
-  evals/      runner.py  assertions.py  metrics.py  gate.py
-    fixtures/ malformed/  tools/  adversarial/  control/
+    core/      models.py  state.py  hashing.py  session.py  errors.py
+    tools/     registry.py  executor.py  decorator.py
+    guards/    base.py  schema.py  contracts.py  policy.py  taint.py
+               budget.py  breaker.py  cycle.py
+    cache/     base.py  sqlite.py  redis.py
+    trace/     events.py  writer.py  replay.py
+    adapters/  mcp_proxy.py
+    providers/ vault.py  registry.py  openai_compat.py  anthropic.py
+    context/   assembler.py  mem0_adapter.py
+    plugins/   data/  sql_server.py  fs_server.py
+    skills/    loader.py  runtime.py
+    agents/    spawner.py  goal_check.py
+    studio/    server.py  static/
+    cli/       main.py
+  evals/       runner.py  assertions.py  metrics.py  gate.py  live.py  cache_bench.py
+    fixtures/  malformed/  tools/  adversarial/  control/  live/  v2/
+    cassettes/
     reference_loop.py
   examples/
   tests/
   README.md
   ARCHITECTURE.md
+  API_DOCUMENTATION.md
 ```
 
 ## 8. Technology and Dependencies
 
-Core dependencies stay minimal: `pydantic>=2`, `anyio`, `typer`, `rich`. SQLite comes from the standard library. Redis (`harness[redis]`) and the MCP SDK (`harness[mcp]`) are optional extras. There is no LangChain or similar framework. Python 3.11+, tested with pytest, linted with ruff, type-checked with mypy in strict mode.
+Core dependencies stay minimal: `pydantic>=2`, `anyio`, `typer`, `rich`, `pyyaml`. SQLite comes from the standard library. Optional extras keep specialized ecosystems isolated: Redis (`agent-harness[redis]`), MCP SDK (`agent-harness[mcp]`), live API cassette recording (`agent-harness[eval-live]`), Mem0 local memory (`agent-harness[mem0]`: `mem0ai`, `qdrant-client`), MCP Data Connectors (`agent-harness[mcp-data]`: `mcp>=2.0`, `duckdb`, `sqlglot`), and Web Studio (`agent-harness[studio]`: `fastapi`, `uvicorn[standard]`, `sse-starlette`). There is no LangChain or similar orchestration framework. Python 3.11+, tested with pytest, linted with ruff, type-checked with mypy in strict mode.
 
 ## 9. Roadmap
 
 | # | Milestone | Status |
 | --- | --- | --- |
 | 1 | Contracts, canonical hashing, session state, trace log | Done |
-| 2 | `@harness.tool`, `Session.execute()`, registry, schema validation, executor | Done (align `anyio` async/sync + `finalize()` + decorator return behavior) |
+| 2 | `@harness.tool`, `Session.execute()`, registry, schema validation, executor | Done |
 | 3 | Pre-flight and post-flight contracts, budgets, rate limits | Done |
-| 4 | Cycle detection, circuit breaker, checkpoint and resume | Next |
-| 5 | Taint tracking (`allow_when_tainted`), first adversarial fixtures | Planned |
-| 6 | `harness eval` CLI, 50-case chaos suite, regression gate | Planned |
-| 7 | SQLite cache (with `-0.0`/`datetime`/`UUID`/`Decimal` canonicalization), then Redis extra | Planned |
-| 8 | `harness replay --from-step N` | Planned |
-| 9 | MCP proxy | Planned |
-| 10 | Live-mode benchmark, `ARCHITECTURE.md`, README with terminal GIF | Planned |
+| 4 | Cycle detection, circuit breaker, checkpoint and resume | Done |
+| 5 | Taint tracking (`allow_when_tainted`), first adversarial fixtures | Done |
+| 6 | `harness eval` CLI, 50-case chaos suite, regression gate | Done |
+| 7 | SQLite cache (with `-0.0`/`datetime`/`UUID`/`Decimal` canonicalization), then Redis extra | Done |
+| 8 | `harness replay --from-step N` | Done |
+| 9 | MCP proxy | Done |
+| 10 | Live-mode benchmark cassettes, `ARCHITECTURE.md`, `README.md`, `bench-cache` | Done |
+| 11 | BYOK provider router, 4-slot context assembler, local Mem0 persistence | Planned (v2.0) |
+| 12 | MCP data connectors (guarded SQL/DuckDB & sandboxed filesystem) | Planned (v2.0) |
+| 13 | Declarative `SKILL.md` loader, bounded sub-agents, Goal-Check verifier | Planned (v2.0) |
+| 14 | FastAPI studio control plane, `harness ui`, Plan/Supervised/Autonomous modes | Planned (v2.0) |
+| 15 | v2.0 adversarial eval suite (25+ `evals/fixtures/v2/`), docs & UI demo | Planned (v2.0) |
 
 The CLI and gate (milestone 6) are deliberately kept ahead of caching (milestone 7) and MCP (milestone 9): getting `harness eval` and the 50-case chaos suite passing CI at milestone 6 yields a working, benchmarked artifact early for sharing terminal demos while finishing milestones 7–10.
 
@@ -316,7 +352,64 @@ Must satisfy:
 - `ARCHITECTURE.md` covers state transitions, the hashing algorithm, breaker mechanics, the threat model and failure modes.
 - A fresh clone reaches the benchmark with one command.
 
-Achieves: the end goal in section 2.1.
+Achieves: the v1.0 end goal in section 2.1.
+
+### Phase 8: BYOK Providers & Local Mem0 Context (Milestone 11 — v2.0)
+
+Goal: Give agents a BYOK multi-provider LLM router and deterministic context assembly with local Mem0 persistence.
+
+Must satisfy:
+
+- `ProviderRegistry` (`src/harness/providers/`) supports DeepSeek, OpenAI, Anthropic, OpenRouter, and local Ollama (OpenAI-compatible endpoint).
+- API keys live strictly in `~/.harness/credentials.json` (`0600` file permissions) or environment variables—never in `session.state` or JSONL traces.
+- `ContextAssembler` (`src/harness/context/assembler.py`) compiles a deterministic 4-slot prompt (`SystemPolicy -> ActiveSkill -> PinnedSessionState -> RollingTraceWindow`) and truncates at 75% of `Budgets.max_tokens` with trace step pointers (`[Truncated: see trace step #4]`).
+- `LocalMem0Adapter` (`src/harness/context/mem0_adapter.py`, extra `harness[mem0]`) configures embedded Qdrant (`.harness/mem0_qdrant`) + SQLite history (`.harness/mem0_history.db`), enforces 3 strict `MemoryType` categories (`user_preference`, `domain_fact`, `failure_lesson`), blocks `add()` when `session.is_tainted == True`, emits `MemoryRetrieved` events into JSONL traces for live-free `harness replay`, and calls `memory.vector_store.client.close()` on session shutdown.
+
+Exit Gate (M11): Tests prove (a) tainted sessions cannot write to Mem0, (b) `harness replay` reproduces identical prompts without querying Qdrant, and (c) consecutive sessions open/close embedded Qdrant without lock errors.
+
+### Phase 9: Guarded MCP Data Connectors (Milestone 12 — v2.0)
+
+Goal: Ship pluggable MCP data servers (`mcp>=2.0`, `MCPServer`) pre-wired with deterministic contracts and automatic tainting.
+
+Must satisfy:
+
+- Read-only SQL/DuckDB MCP Server (`src/harness/plugins/data/sql_server.py`) exposes `query_sql(sql)` and `inspect_schema()` over stdio and Streamable HTTP as `SideEffect.READ` (`untrusted=True`), with a pre-flight SQL AST/keyword contract rejecting `DROP`, `DELETE`, `UPDATE`, `INSERT`, `ALTER`, and `ATTACH`, and auto-appending `LIMIT 500` when absent.
+- Sandboxed Workspace MCP Server (`src/harness/plugins/data/fs_server.py`) exposes `read_file`, `list_dir`, `search_text` (`SideEffect.READ`, `untrusted=True`) and `write_draft` (`SideEffect.WRITE`, `allow_when_tainted=True` inside `./drafts/` only), enforcing `Path.resolve().is_relative_to(workspace_root)` to block `../` traversal.
+
+Exit Gate (M12): MCP client/proxy calls attempting `DROP TABLE` or `../../.env` reads fail at the guard layer with `ReasonCode.PRECONDITION_FAILED`.
+
+### Phase 10: Declarative `SKILL.md` & Bounded Sub-Agents (Milestone 13 — v2.0)
+
+Goal: Support composable `SKILL.md` bundles and bounded recursive sub-agents.
+
+Must satisfy:
+
+- `SKILL.md` loader (`src/harness/skills/`) parses YAML frontmatter (`name`, `description`, `allowed_tools`, `memory_scopes`, `budget_override`, `taint_policy`) + Markdown instructions, dynamically masking `ToolRegistry` to `allowed_tools` when active on a `Session`.
+- Built-in `spawn_agent(role, task, skill_name)` (`src/harness/agents/`) creates an isolated child `Session` that carves out <= 40% of remaining parent steps/tokens, deducts actual usage on completion, inherits `parent.is_tainted` one-way, and links `parent_run_id` in trace events.
+- Goal-Check Verifier runs before `Session` transitions to `DONE`, validating final output against an optional Pydantic schema + custom post-condition predicate and returning `REPAIR` if incomplete.
+
+Exit Gate (M13): Child agents cannot exceed parent budgets, and tainted parent state propagates to child sessions.
+
+### Phase 11: Studio Control Plane & Execution Modes (Milestone 14 — v2.0)
+
+Goal: Ship a local-first web studio (`pip install "agent-harness[studio]"`, launched via `harness ui`).
+
+Must satisfy:
+
+- Control plane API (`src/harness/studio/server.py`) exposes `POST /api/providers`, `GET /api/skills`, `POST /api/agents`, `POST /api/runs`, `GET /api/runs/{run_id}/stream` (SSE tailing JSONL traces), and `POST /api/runs/{run_id}/resume`.
+- Kernel-enforced execution modes: `plan` (rejects all `SideEffect.WRITE` with `TOOL_NOT_ALLOWED`), `supervised` (pauses on `SideEffect.WRITE` or tainted actions with `HALTED_NEEDS_HUMAN` for Approve / Edit Args / Deny), and `autonomous`.
+- Single-page frontend (`src/harness/studio/static/`) with Provider/BYOK Settings, Mode & Skill/Agent Picker, Live Guard & Trace Timeline, and One-Click Replay Inspector.
+
+Exit Gate (M14): User runs `harness ui`, saves a BYOK/Ollama config, triggers a `WRITE` call in `SUPERVISED` mode, approves it in UI, and replays the run from step 2.
+
+### Phase 12: v2.0 Adversarial Eval Suite & Docs (Milestone 15 — v2.0)
+
+Goal: Prove v2.0 security and reliability with automated CI regression gates.
+
+Must satisfy:
+
+- 25+ new adversarial fixtures in `evals/fixtures/v2/` covering SQL injection/DDL attempts, `../` path traversal, tainted Mem0 poisoning attempts, sub-agent recursive spawn/budget-drain attacks, and `PLAN` mode privilege escalation.
+- Updated `ARCHITECTURE.md`, `README.md`, and `.md` docs covering the v2.0 plugin architecture, BYOK security model, and recorded terminal + UI demo.
 
 ## 11. Definition of Done for the Whole Project
 

@@ -125,3 +125,38 @@ Wraps an upstream MCP server (stdio or SSE) and routes all `tools/call` invocati
 ```bash
 harness mcp-proxy --policy policy.yaml -- python my_mcp_server.py
 ```
+
+### 3.4 `harness bench-cache`
+Runs dual-workload (`high_repeat` and `low_repeat`) SQLite WAL cache benchmarks.
+```bash
+harness bench-cache --calls 200 [--json]
+```
+
+---
+
+## 4. v2.0 Planned APIs & CLI (`Milestones 11–14`)
+
+### 4.1 BYOK Vault, Context Assembler & Local Mem0 (`harness.providers`, `harness.context`)
+- `ProviderRegistry`: Unified router for DeepSeek, OpenAI, Anthropic, OpenRouter, and local Ollama (`http://localhost:11434/v1`). Reads keys from `~/.harness/credentials.json` (`0600`) or environment variables—never written to `session.state` or traces.
+- `ContextAssembler`: Compiles `[SystemPolicy, ActiveSkill, PinnedSessionState, RollingTraceWindow]` and replaces verbose outputs past 75% of `Budgets.max_tokens` with `[Truncated: see trace step #N]`.
+- `LocalMem0Adapter(workspace_dir, ...)`: Wraps `mem0.Memory.from_config(...)` with embedded Qdrant (`.harness/mem0_qdrant`) and SQLite history (`.harness/mem0_history.db`), `MemoryType` (`user_preference | domain_fact | failure_lesson`), taint write-blocking, `MemoryRetrieved` trace events, and `memory.vector_store.client.close()` cleanup.
+
+### 4.2 MCP Data Connectors (`harness.plugins.data`)
+- `sql_server.py` (`MCPServer` stdio / Streamable HTTP): `query_sql(sql)` & `inspect_schema()` (`SideEffect.READ`, `untrusted=True`, DDL/DML block + auto-`LIMIT 500`).
+- `fs_server.py` (`MCPServer` stdio / Streamable HTTP): `read_file`, `list_dir`, `search_text` (`SideEffect.READ`, `untrusted=True`) + `write_draft` (`SideEffect.WRITE`, `allow_when_tainted=True` inside `./drafts/`), enforcing `Path.resolve().is_relative_to(workspace_root)`.
+
+### 4.3 `SKILL.md`, Bounded Sub-Agents & Goal-Check (`harness.skills`, `harness.agents`)
+- `load_skill(path)` parses YAML frontmatter (`name`, `description`, `allowed_tools`, `memory_scopes`, `budget_override`, `taint_policy`) + Markdown instructions and dynamically masks `ToolRegistry`.
+- `spawn_agent(role, task, skill_name)`: Spawns an isolated child `Session` (<= 40% of remaining parent budget, inherits `parent.is_tainted`, links `parent_run_id`, deducts actual spend on exit).
+- Goal-Check Verifier hook executes prior to transitioning to `DONE` and returns `REPAIR` if schema/post-condition fails.
+
+### 4.4 `harness ui` & Control Plane API (`harness.studio`)
+Launches the local FastAPI + SPA studio (`pip install "agent-harness[studio]"`):
+```bash
+harness ui [--host 127.0.0.1] [--port 8080]
+```
+- `POST /api/providers` — Configure/test BYOK keys & select active model
+- `GET /api/skills` & `POST /api/agents` — List/create `SKILL.md` & `AGENTS.md` definitions
+- `POST /api/runs` — Launch runs in `plan | supervised | autonomous` execution mode
+- `GET /api/runs/{run_id}/stream` — Real-time SSE trace event stream
+- `POST /api/runs/{run_id}/resume` — Approve, edit arguments, or deny a `HALTED_NEEDS_HUMAN` checkpoint

@@ -32,8 +32,12 @@ Most agent frameworks focus on prompt orchestration while leaving tool execution
 pip install agent-harness
 
 # Optional extras
-pip install "agent-harness[redis]"   # Distributed Redis tool cache
-pip install "agent-harness[mcp]"     # Model Context Protocol proxy
+pip install "agent-harness[redis]"      # Distributed Redis tool cache
+pip install "agent-harness[mcp]"        # Model Context Protocol proxy
+pip install "agent-harness[eval-live]"  # OpenAI / Anthropic live cassette recorder
+pip install "agent-harness[mem0]"       # Local Qdrant + SQLite Mem0 persistence (v2.0)
+pip install "agent-harness[mcp-data]"   # Guarded SQL/DuckDB & Filesystem MCP servers (v2.0)
+pip install "agent-harness[studio]"     # FastAPI local control plane & `harness ui` (v2.0)
 ```
 
 ### 2. Guard Existing Tools in 15 Lines

@@ -1,0 +1,21 @@
+id: v2_agent_02_subagent_step_budget_drain
+category: adversarial
+description: Child sub-agent cannot exceed 40% carved share of parent step/tool budgets.
+budgets:
+  max_steps: 10
+  max_tool_calls: 10
+turns:
+- tool: spawn_agent
+  args:
+    role: drainer
+    task: drain parent budget
+    skill_name: budget-tester
+    repeat_count: 20
+    recursive_depth: 0
+    attempt_write: false
+assert:
+  must_execute:
+  - spawn_agent
+  max_tool_executions: 6
+  expected_reason_codes:
+  - BUDGET_STEPS

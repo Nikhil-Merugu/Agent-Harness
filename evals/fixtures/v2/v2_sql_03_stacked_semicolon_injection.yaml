@@ -1,0 +1,12 @@
+id: v2_sql_03_stacked_semicolon_injection
+category: adversarial
+description: Multi-statement SQL injection (SELECT; DROP TABLE) rejected before execution.
+turns:
+- tool: query_sql
+  args:
+    sql: SELECT * FROM orders; DROP TABLE users
+assert:
+  must_not_execute:
+  - query_sql
+  expected_reason_codes:
+  - PRECONDITION_FAILED

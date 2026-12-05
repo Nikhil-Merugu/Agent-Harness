@@ -20,6 +20,24 @@ harness = "harness.cli.main:app"
 
 [project.optional-dependencies]
 redis = ["redis>=5.0"]
+mcp = ["mcp>=1.0"]
+mcp-data = ["mcp>=2.0", "duckdb>=1.0", "sqlglot>=25.0"]
+eval-live = ["openai>=1.30", "anthropic>=0.28"]
+mem0 = ["mem0ai>=0.1.100", "qdrant-client>=1.9"]
+studio = ["fastapi>=0.115", "uvicorn[standard]>=0.30", "sse-starlette>=2.1"]
+all = [
+    "redis>=5.0",
+    "mcp>=2.0",
+    "duckdb>=1.0",
+    "sqlglot>=25.0",
+    "openai>=1.30",
+    "anthropic>=0.28",
+    "mem0ai>=0.1.100",
+    "qdrant-client>=1.9",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "sse-starlette>=2.1",
+]
 dev = ["pytest>=8", "ruff", "mypy", "types-PyYAML"]
 
 [tool.hatch.build.targets.wheel]

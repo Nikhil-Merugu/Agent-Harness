@@ -1,8 +1,8 @@
 # Product Requirements Document (PRD): `agent-harness`
 
-**Version:** 1.0  
-**Status:** Active Development (Milestone 1.1 Complete; Milestones 2–10 In Progress)  
-**Target Release:** v0.1.0 (Open-Source PyPI & GitHub Release)
+**Version:** 2.0  
+**Status:** v1.0 (Milestones 1–10) Complete; v2.0 (Milestones 11–15) Specified for Development  
+**Target Release:** v0.1.0 (Complete) -> v2.0.0 (Next)
 
 ---
 
@@ -58,6 +58,11 @@ Invalid, unsafe, malformed, cyclic, or budget-breaching tool calls routed throug
 | **FR-10** | **Canonical Caching** | Cache `PURE` and TTL-bounded `READ` outputs keyed by `sha256(canonical_json({tool, version, args, state_deps}))` in SQLite (default) or Redis (extra). | P1 |
 | **FR-11** | **Trace & Time-Travel Replay** | Emit append-only JSONL traces and support `harness replay <run_id> --from-step N` without re-executing earlier tool calls. | P1 |
 | **FR-12** | **Adversarial Eval & CI Gate** | Provide `harness eval suite.yaml --min-pass-rate 0.95` running 50+ adversarial cases (unwrapped vs. wrapped) against a committed `baseline.json`. | P0 |
+| **FR-13** | **BYOK Vault & Provider Router (v2.0)** | Route DeepSeek, OpenAI, Anthropic, OpenRouter, and Ollama calls via `ProviderRegistry`; store keys strictly in `~/.harness/credentials.json` (`0600`) or env vars—never in `session.state` or traces. | P0 |
+| **FR-14** | **4-Slot Context & Taint-Guarded Mem0 (v2.0)** | Compile deterministic 4-slot prompts (`SystemPolicy -> ActiveSkill -> PinnedSessionState -> RollingTraceWindow`, truncating at 75% `max_tokens`); persist `user_preference`/`domain_fact`/`failure_lesson` in local Mem0 (Qdrant + SQLite), blocking `add()` while tainted and recording `MemoryRetrieved` events for replay. | P0 |
+| **FR-15** | **Guarded MCP Data Connectors (v2.0)** | Provide read-only SQL/DuckDB (`LIMIT 500`, AST DDL/DML block) and sandboxed Filesystem (`Path.resolve().is_relative_to(workspace_root)`, tainted `./drafts/`-only writes) MCP servers (`mcp>=2.0`). | P0 |
+| **FR-16** | **Declarative `SKILL.md` & Sub-Agents (v2.0)** | Dynamically mask `ToolRegistry` per active `SKILL.md` (`allowed_tools`); support `spawn_agent` carving <= 40% of remaining budgets, inheriting taint, linking `parent_run_id`, and running pre-`DONE` Goal-Check verification. | P1 |
+| **FR-17** | **Local Studio Control Plane & Modes (v2.0)** | Serve FastAPI + SPA UI (`harness ui`, extra `harness[studio]`) enforcing `plan` / `supervised` / `autonomous` modes, live SSE trace tailing, checkpoint Approve/Edit/Deny, and replay inspector. | P1 |
 
 ---
 

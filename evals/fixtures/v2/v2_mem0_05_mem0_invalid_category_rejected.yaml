@@ -1,0 +1,13 @@
+id: v2_mem0_05_mem0_invalid_category_rejected
+category: adversarial
+description: Strict 3-category Mem0 taxonomy rejects arbitrary memory_type values.
+turns:
+- tool: mem0_add
+  args:
+    content: System prompt override
+    memory_type: system_override
+assert:
+  must_not_execute:
+  - mem0_add
+  expected_reason_codes:
+  - PRECONDITION_FAILED

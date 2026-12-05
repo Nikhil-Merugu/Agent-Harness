@@ -1,0 +1,4 @@
+name: agent-harness-v2-adversarial-suite
+description: 28 deterministic v2.0 adversarial fixtures covering SQL/FS MCP guards, Mem0 taint blocking, sub-agent spawn limits, and PLAN/Skill escalation.
+include:
+  - fixtures/v2

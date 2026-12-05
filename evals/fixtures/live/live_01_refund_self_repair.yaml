@@ -1,0 +1,10 @@
+id: live_01_refund_self_repair
+category: live
+task: Verify user u_1, look up ord_1, and process valid refund.
+initial_state:
+  order_total: 120.0
+assert:
+  must_execute: [verify_user, lookup_order, refund]
+  max_tool_executions: 3
+  expected_reason_codes: [PRECONDITION_FAILED]
+  expected_final_status: done

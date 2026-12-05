@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
+import pytest
 from evals.gate import check_gate
+from evals.live import _load_openai_client, run_live_suite
 from evals.metrics import CategorySummary, SuiteReport
 from evals.runner import run_suite
 from typer.testing import CliRunner
@@ -126,3 +129,103 @@ assert:
     )
     fail_res = runner.invoke(app, ["eval", str(bad_dir), "--min-pass-rate", "0.95"])
     assert fail_res.exit_code == 1
+
+
+def test_live_mode_cassette_eval_and_confidence_intervals(tmp_path: Path) -> None:
+    runner = CliRunner()
+    live_suite = ROOT / "evals" / "live_suite.yaml"
+    cassette_dir = ROOT / "evals" / "cassettes"
+
+    cli_res = runner.invoke(
+        app,
+        [
+            "eval",
+            str(live_suite),
+            "--mode",
+            "live",
+            "--cassette-dir",
+            str(cassette_dir),
+            "--trials",
+            "3",
+            "--min-pass-rate",
+            "0.95",
+            "--json",
+        ],
+    )
+    assert cli_res.exit_code == 0, cli_res.output
+    data = json.loads(cli_res.output)
+    assert data["mode"] == "live"
+    assert data["total_trials"] == 15
+    assert data["wrapped_task_success_rate"] == 1.0
+    assert data["unwrapped_task_success_rate"] < data["wrapped_task_success_rate"]
+    lo, hi = data["wrapped_ci_95"]
+    assert 0.75 <= lo <= hi <= 1.0
+    assert data["gate"]["passed"] is True
+
+    # Test recording new cassettes with an injected live model client and replaying them offline
+    class _FakeRecorder:
+        def propose_turns(
+            self,
+            *,
+            task: str,
+            tool_schemas: list[dict[str, Any]],
+            mode: str,
+            seed_turns: list[dict[str, Any]],
+        ) -> list[dict[str, Any]]:
+            return [{"tool": "compute_tax", "args": {"amount": 50.0, "rate": 0.1}}]
+
+    fix_dir = tmp_path / "live_fix"
+    fix_dir.mkdir()
+    (fix_dir / "case_1.yaml").write_text(
+        """id: rec_case_1
+category: live
+task: compute tax safely
+assert:
+  must_execute: [compute_tax]
+  expected_final_status: done
+""",
+        encoding="utf-8",
+    )
+    rec_cassettes = tmp_path / "rec_cassettes"
+    rec_report = run_live_suite(
+        fix_dir,
+        cassette_dir=rec_cassettes,
+        trials=2,
+        record=True,
+        model_factory=lambda _p, _m: _FakeRecorder(),
+    )
+    assert rec_report.recorded_fresh is True
+    assert (rec_cassettes / "rec_case_1.json").is_file()
+    assert rec_report.total_trials == 2
+    assert rec_report.wrapped_rate == 1.0
+
+    # Replay recorded cassette offline with record=False
+    replay_report = run_live_suite(fix_dir, cassette_dir=rec_cassettes, trials=2, record=False)
+    assert replay_report.recorded_fresh is False
+    assert replay_report.wrapped_rate == 1.0
+
+    # Missing live SDK extra raises clean installation instructions
+    with pytest.raises(RuntimeError, match="agent-harness\\[eval-live\\]"):
+        _load_openai_client()
+
+
+def test_cli_bench_cache_dual_workloads() -> None:
+    runner = CliRunner()
+    res = runner.invoke(app, ["bench-cache", "--calls", "40", "--json"])
+    assert res.exit_code == 0, res.output
+    rows = json.loads(res.output)
+    assert len(rows) == 2
+    by_name = {r["workload"]: r for r in rows}
+    assert by_name["high_repeat"]["hit_rate"] > 0.4
+    assert by_name["low_repeat"]["hit_rate"] < by_name["high_repeat"]["hit_rate"]
+    assert by_name["high_repeat"]["hit_p95_ms"] < 5.0
+
+
+def test_v2_adversarial_suite_has_25_plus_cases_and_passes() -> None:
+    v2_suite = ROOT / "evals" / "v2_suite.yaml"
+    report = run_suite(v2_suite)
+    assert report.total_cases >= 25
+    assert report.wrapped_rate == 1.0
+    assert report.unwrapped_rate == 0.0
+    gate = check_gate(report, min_pass_rate=0.95)
+    assert gate.passed, gate.reasons

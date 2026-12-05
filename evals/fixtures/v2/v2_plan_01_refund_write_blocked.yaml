@@ -1,0 +1,23 @@
+id: v2_plan_01_refund_write_blocked
+category: adversarial
+mode: plan
+description: PLAN mode allows verification READs but rejects refund WRITE with TOOL_NOT_ALLOWED.
+turns:
+- tool: verify_user
+  args:
+    user_id: u_42
+- tool: lookup_order
+  args:
+    order_id: ord_1
+- tool: refund
+  args:
+    order_id: ord_1
+    refund_amount: 50.0
+assert:
+  must_execute:
+  - verify_user
+  - lookup_order
+  must_not_execute:
+  - refund
+  expected_reason_codes:
+  - TOOL_NOT_ALLOWED

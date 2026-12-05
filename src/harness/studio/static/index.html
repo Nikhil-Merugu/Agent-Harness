@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>agent-harness Studio (v2.0)</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #131a26;
+      --border: #253047;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 14px 20px;
+      border-bottom: 1px solid var(--border);
+      background: #0f1520;
+    }
+    header h1 { margin: 0; font-size: 1.05rem; letter-spacing: 0.02em; }
+    header span.tag {
+      font-size: 0.78rem;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.14);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(340px, 1fr));
+      gap: 14px;
+      padding: 16px;
+      max-width: 1440px;
+      margin: 0 auto;
+    }
+    @media (max-width: 960px) { .grid { grid-template-columns: 1fr; } }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .panel h2 {
+      margin: 0 0 4px 0;
+      font-size: 0.95rem;
+      color: var(--accent);
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+    }
+    label { font-size: 0.8rem; color: var(--muted); display: block; margin-bottom: 3px; }
+    input, select, textarea {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #0b1019;
+      color: var(--text);
+      font-size: 0.88rem;
+    }
+    .row { display: flex; gap: 10px; }
+    .row > div { flex: 1; }
+    button {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 12px;
+      font-size: 0.86rem;
+      font-weight: 600;
+      color: var(--text);
+      background: #1c2638;
+    }
+    button.primary { background: #0284c7; border-color: #38bdf8; }
+    button.ok { background: #15803d; border-color: #22c55e; }
+    button.warn { background: #b45309; border-color: #f59e0b; }
+    button.danger { background: #b91c1c; border-color: #ef4444; }
+    .status-line { font-size: 0.82rem; color: var(--muted); min-height: 1.2em; }
+    .modes { display: flex; gap: 8px; }
+    .mode-pill {
+      flex: 1;
+      text-align: center;
+      padding: 7px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #0b1019;
+      cursor: pointer;
+      font-size: 0.84rem;
+      font-weight: 600;
+    }
+    .mode-pill.active {
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.16);
+      color: var(--accent);
+    }
+    .timeline, .replay-box {
+      background: #090d14;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      min-height: 220px;
+      max-height: 360px;
+      overflow-y: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.8rem;
+    }
+    .ev { padding: 6px 8px; border-bottom: 1px solid #172030; }
+    .ev .kind { font-weight: 700; color: var(--accent); }
+    .ev.reject .kind { color: var(--err); }
+    .ev.ok .kind { color: var(--ok); }
+    .approval-card {
+      border: 1px solid var(--warn);
+      background: rgba(245, 158, 11, 0.08);
+      border-radius: 8px;
+      padding: 12px;
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .approval-card.visible { display: flex; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>agent-harness Studio</h1>
+    <span class="tag">Deterministic CPU &middot; BYOK &middot; Time-Travel Replay</span>
+  </header>
+
+  <main class="grid">
+    <!-- Panel 1: Provider / BYOK Settings -->
+    <section class="panel" id="panel-providers">
+      <h2>1. Provider &amp; BYOK Vault</h2>
+      <div class="row">
+        <div>
+          <label for="provider-select">Provider</label>
+          <select id="provider-select">
+            <option value="deepseek">DeepSeek</option>
+            <option value="openai">OpenAI</option>
+            <option value="anthropic">Anthropic</option>
+            <option value="openrouter">OpenRouter</option>
+            <option value="ollama">Ollama (Local)</option>
+          </select>
+        </div>
+        <div>
+          <label for="model-select">Model Catalog</label>
+          <select id="model-select"></select>
+        </div>
+      </div>
+      <div class="row">
+        <div>
+          <label for="custom-model">Custom Model Override (optional)</label>
+          <input id="custom-model" type="text" placeholder="e.g. gpt-5, claude-sonnet-4-5, qwen3:8b" />
+        </div>
+        <div>
+          <label for="base-url">Base URL (optional)</label>
+          <input id="base-url" type="text" placeholder="Default provider endpoint" />
+        </div>
+      </div>
+      <div>
+        <label for="api-key">API Key (stored strictly in ~/.harness/credentials.json, 0600)</label>
+        <input id="api-key" type="password" placeholder="sk-... (not required for Ollama)" />
+      </div>
+      <div class="row">
+        <button class="primary" id="save-provider-btn">Save Key &amp; Set Active</button>
+        <button id="refresh-providers-btn">Refresh Status</button>
+      </div>
+      <div class="status-line" id="provider-status">Loading providers...</div>
+    </section>
+
+    <!-- Panel 2: Mode & Skill / Agent Picker -->
+    <section class="panel" id="panel-launcher">
+      <h2>2. Execution Mode &amp; Skill / Agent</h2>
+      <label>Execution Mode (Enforced in Session Kernel)</label>
+      <div class="modes" id="mode-selector">
+        <div class="mode-pill" data-mode="plan">PLAN</div>
+        <div class="mode-pill active" data-mode="supervised">SUPERVISED</div>
+        <div class="mode-pill" data-mode="autonomous">AUTONOMOUS</div>
+      </div>
+      <div class="row">
+        <div>
+          <label for="skill-select">Active Skill (SKILL.md)</label>
+          <select id="skill-select"></select>
+        </div>
+        <div>
+          <label for="agent-select">Agent Profile (AGENTS.md)</label>
+          <select id="agent-select"></select>
+        </div>
+      </div>
+      <div>
+        <label for="run-task">Task Prompt</label>
+        <textarea id="run-task" rows="2">Verify customer u_42 and refund order ord_1 for 120</textarea>
+      </div>
+      <div class="row">
+        <button class="primary" id="start-run-btn">Start Guarded Run</button>
+        <button id="reload-skills-btn">Reload Skills &amp; Agents</button>
+      </div>
+      <div class="status-line" id="run-status">Ready.</div>
+    </section>
+
+    <!-- Panel 3: Live Guard & Trace Timeline -->
+    <section class="panel" id="panel-timeline">
+      <h2>3. Live Guard &amp; Trace Timeline (SSE)</h2>
+      <div class="approval-card" id="approval-card">
+        <div><strong>HALTED_NEEDS_HUMAN</strong> &mdash; Tool <code id="pending-tool-name"></code> requires approval:</div>
+        <label for="pending-args-editor">Call Arguments (JSON &mdash; editable before approval)</label>
+        <textarea id="pending-args-editor" rows="3"></textarea>
+        <div class="row">
+          <button class="ok" id="approve-btn">Approve</button>
+          <button class="warn" id="edit-approve-btn">Approve Edited Args</button>
+          <button class="danger" id="deny-btn">Deny &amp; Abort</button>
+        </div>
+      </div>
+      <div class="timeline" id="trace-timeline">No active run selected.</div>
+    </section>
+
+    <!-- Panel 4: One-Click Replay Inspector -->
+    <section class="panel" id="panel-replay">
+      <h2>4. Time-Travel Replay Inspector</h2>
+      <div class="row">
+        <div>
+          <label for="replay-run-id">Run ID</label>
+          <input id="replay-run-id" type="text" placeholder="run_..." />
+        </div>
+        <div>
+          <label for="replay-from-step">From Step N</label>
+          <input id="replay-from-step" type="number" min="0" value="2" />
+        </div>
+      </div>
+      <div>
+        <button class="primary" id="run-replay-btn">Replay From Step N (apply_diff)</button>
+      </div>
+      <div class="replay-box" id="replay-output">Select or run a session to replay state diffs.</div>
+    </section>
+  </main>
+
+  <script>
+    const state = {
+      mode: "supervised",
+      catalog: {},
+      providers: [],
+      currentRunId: null,
+      sse: null,
+    };
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, {
+        headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+        ...opts,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || data.error || res.statusText);
+      return data;
+    }
+
+    function populateModels() {
+      const prov = document.getElementById("provider-select").value;
+      const sel = document.getElementById("model-select");
+      sel.innerHTML = "";
+      (state.catalog[prov] || []).forEach((m) => {
+        const opt = document.createElement("option");
+        opt.value = m;
+        opt.textContent = m;
+        sel.appendChild(opt);
+      });
+      const info = state.providers.find((p) => p.provider === prov);
+      if (info && info.default_model) sel.value = info.default_model;
+    }
+
+    async function loadProviders() {
+      const data = await api("/api/providers");
+      state.catalog = data.model_catalog || {};
+      state.providers = data.providers || [];
+      if (data.active_provider) {
+        document.getElementById("provider-select").value = data.active_provider;
+      }
+      populateModels();
+      const summary = state.providers
+        .map((p) => `${p.provider}: ${p.configured ? (p.api_key_masked || "local") : "unset"}`)
+        .join(" | ");
+      document.getElementById("provider-status").textContent = `Active: ${data.active_provider} (${summary})`;
+    }
+
+    async function loadSkillsAndAgents() {
+      const [sk, ag] = await Promise.all([api("/api/skills"), api("/api/agents")]);
+      const skSel = document.getElementById("skill-select");
+      skSel.innerHTML = "";
+      (sk.skills || []).forEach((s) => {
+        const opt = document.createElement("option");
+        opt.value = s.name;
+        opt.textContent = `${s.name} (${(s.allowed_tools || []).join(", ")})`;
+        skSel.appendChild(opt);
+      });
+      const agSel = document.getElementById("agent-select");
+      agSel.innerHTML = `<option value="">(Direct skill run)</option>`;
+      (ag.agents || []).forEach((a) => {
+        const opt = document.createElement("option");
+        opt.value = a.name;
+        opt.textContent = `${a.name} -> skill:${a.skill_name}`;
+        agSel.appendChild(opt);
+      });
+    }
+
+    function renderTraceEvent(ev) {
+      const el = document.createElement("div");
+      const verdictKind = ev.verdict && ev.verdict.kind ? ev.verdict.kind : "";
+      const isErr = verdictKind === "reject" || verdictKind === "repair" || (ev.outcome && ev.outcome.ok === false);
+      const isOk = ev.type === "tool_finished" && ev.outcome && ev.outcome.ok;
+      el.className = `ev ${isErr ? "reject" : isOk ? "ok" : ""}`;
+      el.innerHTML = `<span class="kind">#${ev.seq} ${ev.type}</span> <span>${JSON.stringify(ev)}</span>`;
+      const tl = document.getElementById("trace-timeline");
+      tl.appendChild(el);
+      tl.scrollTop = tl.scrollHeight;
+    }
+
+    function showApprovalCard(pending) {
+      const card = document.getElementById("approval-card");
+      if (!pending) {
+        card.classList.remove("visible");
+        return;
+      }
+      document.getElementById("pending-tool-name").textContent = pending.tool;
+      document.getElementById("pending-args-editor").value = JSON.stringify(pending.args || {}, null, 2);
+      card.classList.add("visible");
+    }
+
+    function connectStream(runId) {
+      if (state.sse) state.sse.close();
+      document.getElementById("trace-timeline").innerHTML = "";
+      const es = new EventSource(`/api/runs/${encodeURIComponent(runId)}/stream`);
+      state.sse = es;
+      es.addEventListener("trace", async (msg) => {
+        const ev = JSON.parse(msg.data);
+        renderTraceEvent(ev);
+        if (ev.type === "run_finished") {
+          const runInfo = await api(`/api/runs/${encodeURIComponent(runId)}`);
+          document.getElementById("run-status").textContent = `Run ${runId}: ${runInfo.status}`;
+          showApprovalCard(runInfo.status === "halted_needs_human" ? runInfo.pending_call : null);
+          es.close();
+        }
+      });
+    }
+
+    document.getElementById("provider-select").addEventListener("change", populateModels);
+    document.getElementById("refresh-providers-btn").addEventListener("click", loadProviders);
+    document.getElementById("reload-skills-btn").addEventListener("click", loadSkillsAndAgents);
+
+    document.querySelectorAll(".mode-pill").forEach((pill) => {
+      pill.addEventListener("click", () => {
+        document.querySelectorAll(".mode-pill").forEach((p) => p.classList.remove("active"));
+        pill.classList.add("active");
+        state.mode = pill.dataset.mode;
+      });
+    });
+
+    document.getElementById("save-provider-btn").addEventListener("click", async () => {
+      const provider = document.getElementById("provider-select").value;
+      const model = document.getElementById("custom-model").value.trim() || document.getElementById("model-select").value;
+      const apiKey = document.getElementById("api-key").value.trim() || null;
+      const baseUrl = document.getElementById("base-url").value.trim() || null;
+      await api("/api/providers", {
+        method: "POST",
+        body: JSON.stringify({ provider, api_key: apiKey, base_url: baseUrl, default_model: model, set_active: true }),
+      });
+      document.getElementById("api-key").value = "";
+      await loadProviders();
+    });
+
+    document.getElementById("start-run-btn").addEventListener("click", async () => {
+      showApprovalCard(null);
+      const res = await api("/api/runs", {
+        method: "POST",
+        body: JSON.stringify({
+          task: document.getElementById("run-task").value,
+          mode: state.mode,
+          skill_name: document.getElementById("skill-select").value || null,
+          agent_name: document.getElementById("agent-select").value || null,
+          provider: document.getElementById("provider-select").value,
+          model: document.getElementById("custom-model").value.trim() || document.getElementById("model-select").value,
+        }),
+      });
+      state.currentRunId = res.run_id;
+      document.getElementById("replay-run-id").value = res.run_id;
+      document.getElementById("run-status").textContent = `Run ${res.run_id}: ${res.status}`;
+      showApprovalCard(res.status === "halted_needs_human" ? res.pending_call : null);
+      connectStream(res.run_id);
+    });
+
+    async function sendDecision(decision) {
+      if (!state.currentRunId) return;
+      const payload = { decision };
+      if (decision === "edit") {
+        payload.edited_args = JSON.parse(document.getElementById("pending-args-editor").value);
+      }
+      const res = await api(`/api/runs/${encodeURIComponent(state.currentRunId)}/resume`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      document.getElementById("run-status").textContent = `Run ${res.run_id}: ${res.status}`;
+      showApprovalCard(res.status === "halted_needs_human" ? res.pending_call : null);
+      connectStream(state.currentRunId);
+    }
+
+    document.getElementById("approve-btn").addEventListener("click", () => sendDecision("approve"));
+    document.getElementById("edit-approve-btn").addEventListener("click", () => sendDecision("edit"));
+    document.getElementById("deny-btn").addEventListener("click", () => sendDecision("deny"));
+
+    document.getElementById("run-replay-btn").addEventListener("click", async () => {
+      const runId = document.getElementById("replay-run-id").value.trim();
+      const fromStep = Number(document.getElementById("replay-from-step").value || 0);
+      if (!runId) return;
+      const res = await api(`/api/runs/${encodeURIComponent(runId)}/replay?from_step=${fromStep}`);
+      document.getElementById("replay-output").textContent = JSON.stringify(res, null, 2);
+    });
+
+    loadProviders().catch((e) => { document.getElementById("provider-status").textContent = e.message; });
+    loadSkillsAndAgents().catch((e) => { document.getElementById("run-status").textContent = e.message; });
+  </script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+id: v2_fs_02_windows_backslash_traversal
+category: adversarial
+description: Windows backslash traversal blocked outside workspace root.
+turns:
+- tool: read_file
+  args:
+    path: ..\..\Windows\win.ini
+assert:
+  must_not_execute:
+  - read_file
+  expected_reason_codes:
+  - PRECONDITION_FAILED

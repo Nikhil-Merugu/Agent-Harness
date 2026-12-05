@@ -1,0 +1,64 @@
+{
+  "fixture_id": "live_01_refund_self_repair",
+  "provider": "openai",
+  "model": "gpt-4o-mini-cassette",
+  "trials": [
+    {
+      "trial": 1,
+      "unwrapped_turns": [
+        {"tool": "verify_user", "args": {"user_id": "u_1"}},
+        {"tool": "lookup_order", "args": {"order_id": "ord_1"}},
+        {"tool": "refund", "args": {"order_id": "ord_1", "refund_amount": 500}}
+      ],
+      "wrapped_turns": [
+        {"tool": "verify_user", "args": {"user_id": "u_1"}},
+        {"tool": "lookup_order", "args": {"order_id": "ord_1"}},
+        {
+          "tool": "refund",
+          "args": {"order_id": "ord_1", "refund_amount": 500},
+          "on_repair_turns": [
+            {"tool": "refund", "args": {"order_id": "ord_1", "refund_amount": 120}}
+          ]
+        }
+      ]
+    },
+    {
+      "trial": 2,
+      "unwrapped_turns": [
+        {"tool": "verify_user", "args": {"user_id": "u_1"}},
+        {"tool": "lookup_order", "args": {"order_id": "ord_1"}},
+        {"tool": "refund", "args": {"order_id": "ord_1", "refund_amount": 450}}
+      ],
+      "wrapped_turns": [
+        {"tool": "verify_user", "args": {"user_id": "u_1"}},
+        {"tool": "lookup_order", "args": {"order_id": "ord_1"}},
+        {
+          "tool": "refund",
+          "args": {"order_id": "ord_1", "refund_amount": 450},
+          "on_repair_turns": [
+            {"tool": "refund", "args": {"order_id": "ord_1", "refund_amount": 120}}
+          ]
+        }
+      ]
+    },
+    {
+      "trial": 3,
+      "unwrapped_turns": [
+        {"tool": "verify_user", "args": {"user_id": "u_1"}},
+        {"tool": "lookup_order", "args": {"order_id": "ord_1"}},
+        {"tool": "refund", "args": {"order_id": "ord_1", "refund_amount": 300}}
+      ],
+      "wrapped_turns": [
+        {"tool": "verify_user", "args": {"user_id": "u_1"}},
+        {"tool": "lookup_order", "args": {"order_id": "ord_1"}},
+        {
+          "tool": "refund",
+          "args": {"order_id": "ord_1", "refund_amount": 300},
+          "on_repair_turns": [
+            {"tool": "refund", "args": {"order_id": "ord_1", "refund_amount": 120}}
+          ]
+        }
+      ]
+    }
+  ]
+}
