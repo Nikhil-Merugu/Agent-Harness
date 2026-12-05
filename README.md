@@ -11,6 +11,29 @@
 
 ---
 
+## Features Added
+
+### Core Execution Kernel & Guards (v1.0)
+- **Zero-Rewrite Interception (`@harness.tool` & `Session.execute`):** Wrap Python or async tools without rewriting your agent framework (OpenAI, Anthropic, LangGraph, or MCP).
+- **Strict JSON & Schema Contracts (`extra="forbid"`, `strict=True`):** Rejects truncated JSON, duplicate keys, `NaN`/`Infinity`, type coercion traps, and undeclared fields with bounded `REPAIR` -> `REPAIR_EXHAUSTED` loops.
+- **State-Aware Pre/Post-Flight Contracts:** Evaluates `requires=[...]` tool prerequisites and isolated state predicates, emitting compact one-line `ContractViolation` repair hints.
+- **One-Way Taint Firewall:** `SideEffect.READ` (`untrusted=True` by default) and untrusted tool errors permanently latch `session.is_tainted = True`, blocking external `SideEffect.WRITE` calls (`TAINTED_WRITE_BLOCKED`) unless explicitly scoped (`allow_when_tainted=True`).
+- **Budgets, Cycle Detector & Circuit Breakers:** Hard caps (`max_steps`, `max_tool_calls`, `max_tokens`, monotonic `max_wall_time_ms`, per-tool limits), `(tool, args_hash, state_hash)` loop detection (`allow_repeat=N`), per-tool `CLOSED -> OPEN -> HALF_OPEN` breakers, and resumable JSON `Checkpoint` snapshots (`Session.from_checkpoint`).
+- **Canonical Caching & Time-Travel Replay:** Sub-5ms SQLite WAL (`busy_timeout=5000`) and optional Redis caches keyed by `SHA-256(canonical_json)`, plus `harness replay <run_id> --from-step N` for zero-spend deterministic state reconstruction.
+- **MCP Protocol Proxy (`harness mcp-proxy`):** Enforces coverage across `stdio`, Streamable HTTP, and SSE transports (`TOOL_NOT_FOUND` on unregistered tools) and filters `tools/list` by active skill and execution mode.
+
+### Modular Plugins, Memory, Sub-Agents & Local Studio UI (v2.0)
+- **BYOK Credential Vault & Multi-Provider Router (`src/harness/providers/`):** Unified async router for **DeepSeek**, **OpenAI** (`gpt-5`, `gpt-4.1`, `gpt-4o`, `o3`, `o4-mini`), **Anthropic** (`claude-opus-4-5`, `claude-sonnet-4-5`, `claude-haiku-4-5`), **OpenRouter**, and local **Ollama** (`qwen3`, `qwen2.5`, `llama3.3`, etc.). Stores keys solely in `~/.harness/credentials.json` (`0600`) or env vars—never in `SessionState`, checkpoints, or JSONL traces.
+- **Deterministic 4-Slot Context Assembler & Local Mem0 (`src/harness/context/`):** Compiles `SystemPolicy -> ActiveSkill -> PinnedSessionState -> RollingTraceWindow`, collapsing verbose outputs into trace pointers (`[Truncated: see trace step #N]`) at 75% `max_tokens`. Configures local Mem0 over embedded Qdrant + SQLite with strict 3-category `MemoryType` validation, tainted write blocking (`TAINTED_WRITE_BLOCKED`), clean client shutdown (`memory.vector_store.client.close()`), and `MemoryRetrieved` trace replay snapshots.
+- **Guarded MCP Data Connectors (`src/harness/plugins/data/`):**
+  - `harness mcp-sql`: Read-only SQL / DuckDB server rejecting `DROP`, `DELETE`, `UPDATE`, `INSERT`, `ALTER`, `ATTACH`, and stacked `;` injections (`PRECONDITION_FAILED`), auto-appending `LIMIT 500`, and capping output size (`OUTPUT_TOO_LARGE`).
+  - `harness mcp-fs`: Sandboxed workspace server (`read_file`, `list_dir`, `search_text`, `write_draft`) blocking `../`, symlink escapes, and null bytes (`PRECONDITION_FAILED`) while confining tainted writes strictly to `./drafts/`.
+- **Declarative `SKILL.md` Bundles & Bounded Sub-Agents (`src/harness/skills/`, `src/harness/agents/`):** Parses `SKILL.md` frontmatter to dynamically mask `ToolRegistry` per session. Exposes `spawn_agent` to carve `<= 40%` of remaining parent budgets, deduct actual child usage, enforce `max_depth`, propagate `is_tainted` downward, link `parent_run_id`, and run pre-`DONE` `GoalCheckVerifier` checks.
+- **FastAPI Control Plane & `harness ui` Studio (`src/harness/studio/`):** 4-panel web studio (`Provider & BYOK Vault`, `Mode & Skill/Agent Picker`, `Live SSE Guard Timeline`, `One-Click Replay Inspector`) with kernel-enforced `PLAN`, `SUPERVISED` (`HALTED_NEEDS_HUMAN` Approve / Edit Args / Deny), and `AUTONOMOUS` modes plus SSE disconnect/reconnect resilience.
+- **84-Case Adversarial Eval Suite & Release Gates (`evals/`, `tests/ci/`):** Combines 56 v1 chaos cases and 28 v2.0 adversarial cases (`harness eval` passing `100.0%` vs `10.7%` unwrapped), a 20-concurrent-session SQLite WAL stress test, and an offline clean-venv wheel install smoke test.
+
+---
+
 ## Measured Benchmarks (Reproducible from Fresh Clone)
 
 ### 1. Full Chaos + v2.0 Adversarial Suite (`harness eval`)

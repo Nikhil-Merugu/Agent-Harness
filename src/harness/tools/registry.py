@@ -1,6 +1,7 @@
 """Tool registry and declarative tool specification."""
 from __future__ import annotations
 
+import builtins
 import inspect
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -28,6 +29,7 @@ def derive_input_model(fn: Callable[..., Any], *, name: str) -> type[BaseModel]:
         TypeError: If any parameter lacks a type annotation.
     """
     sig = inspect.signature(fn)
+    hints: dict[str, Any]
     try:
         hints = get_type_hints(fn)
     except Exception:  # noqa: BLE001 - fall back to raw annotations on unresolved refs
@@ -161,7 +163,7 @@ class ToolRegistry:
         """Remove `name` from the registry if present, returning whether it existed."""
         return self._tools.pop(name, None) is not None
 
-    def list(self) -> list[ToolSpec]:
+    def list(self) -> builtins.list[ToolSpec]:
         return [self._tools[k] for k in sorted(self._tools)]
 
     def __contains__(self, name: str) -> bool:

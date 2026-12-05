@@ -1,6 +1,7 @@
 """Bounded sub-agent spawner, `AGENTS.md` registry, and skill-scoped LLM agent loop."""
 from __future__ import annotations
 
+import builtins
 import math
 import re
 from collections.abc import Callable, Coroutine
@@ -130,7 +131,7 @@ def builtin_default_agents() -> list[AgentDefinition]:
 class AgentRegistry:
     """Catalog of declarative agent profiles validating skill bindings."""
 
-    def __init__(self, initial: list[AgentDefinition] | None = None) -> None:
+    def __init__(self, initial: builtins.list[AgentDefinition] | None = None) -> None:
         self._agents: dict[str, AgentDefinition] = {}
         for item in initial or ():
             self.register(item)
@@ -167,7 +168,7 @@ class AgentRegistry:
     def get(self, name: str) -> AgentDefinition | None:
         return self._agents.get(name)
 
-    def list(self) -> list[AgentDefinition]:
+    def list(self) -> builtins.list[AgentDefinition]:
         return [self._agents[k] for k in sorted(self._agents)]
 
     def validate_skills(self, skill_registry: SkillRegistry) -> None:

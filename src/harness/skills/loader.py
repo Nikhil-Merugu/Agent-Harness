@@ -1,6 +1,7 @@
 """Declarative `SKILL.md` parser, registry, and dynamic `ToolRegistry` masking."""
 from __future__ import annotations
 
+import builtins
 import re
 from pathlib import Path
 from typing import Any, Literal
@@ -145,7 +146,7 @@ def builtin_default_skills() -> list[SkillDefinition]:
 class SkillRegistry:
     """Catalog of declarative `SKILL.md` bundles."""
 
-    def __init__(self, initial: list[SkillDefinition] | None = None) -> None:
+    def __init__(self, initial: builtins.list[SkillDefinition] | None = None) -> None:
         self._skills: dict[str, SkillDefinition] = {}
         for item in initial or ():
             self.register(item)
@@ -192,7 +193,7 @@ class SkillRegistry:
             raise KeyError(f"Skill '{name}' is not registered")
         return skill
 
-    def list(self) -> list[SkillDefinition]:
+    def list(self) -> builtins.list[SkillDefinition]:
         return [self._skills[k] for k in sorted(self._skills)]
 
     def to_markdown(self, name: str) -> str:
