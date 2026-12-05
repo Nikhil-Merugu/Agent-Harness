@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib
 import json
+import operator
 import sys
 import uuid
 from collections.abc import Callable, Sequence
@@ -25,7 +27,6 @@ from harness.core.models import (
     Halt,
     Ok,
     SideEffect,
-    ToolCall,
     Verdict,
     VerdictKind,
 )
@@ -39,8 +40,8 @@ _DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 def _load_mcp_sdk() -> tuple[Any, Any]:
     """Lazily load the optional `mcp` SDK (`pip install 'agent-harness[mcp]'`)."""
     try:
-        import mcp  # type: ignore[import-not-found]
-        from mcp import types as mcp_types
+        mcp = importlib.import_module("mcp")
+        mcp_types = importlib.import_module("mcp.types")
     except ImportError as exc:
         raise RuntimeError(
             "MCP SDK adapter requires the optional extra: pip install 'agent-harness[mcp]'"
@@ -276,7 +277,7 @@ def _json_type_to_annotation(schema: dict[str, Any], *, model_prefix: str) -> An
 
     if "enum" in schema and isinstance(schema["enum"], list) and schema["enum"]:
         values = tuple(schema["enum"])
-        return Literal.__getitem__(values)
+        return operator.getitem(cast(Any, Literal), values)
 
     if raw_type == "string":
         return str
@@ -588,7 +589,8 @@ class MCPProxy:
         resolved_call_id = call_id or f"mcp_{self._call_counter}"
         raw_args: dict[str, Any] | str = {} if arguments is None else arguments
         result = await self.session.execute(
-            ToolCall(call_id=resolved_call_id, tool=name, args=raw_args)
+            {"tool": name, "args": raw_args},
+            call_id=resolved_call_id,
         )
 
         if isinstance(result, Ok):

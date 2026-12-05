@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import re
 import sqlite3
 from pathlib import Path
@@ -103,8 +104,8 @@ def _strip_comments_and_strings(sql: str) -> tuple[str, list[str]]:
 def _sqlglot_validate(sql: str) -> str | None:
     """Optional deeper AST check when `sqlglot` (`agent-harness[mcp-data]`) is installed."""
     try:
-        import sqlglot  # type: ignore[import-not-found]
-        from sqlglot import exp
+        sqlglot = importlib.import_module("sqlglot")
+        exp = sqlglot.exp
     except ImportError:
         return None
 
@@ -236,7 +237,7 @@ class DuckDBSqlBackend:
     @staticmethod
     def _load_duckdb() -> Any:
         try:
-            import duckdb  # type: ignore[import-not-found]
+            duckdb = importlib.import_module("duckdb")
         except ImportError as exc:
             raise RuntimeError(
                 "DuckDB SQL connector requires optional extra: pip install 'agent-harness[mcp-data]'"
@@ -370,12 +371,12 @@ def build_sql_mcp_server(
     )
     if use_mcp_sdk:
         try:
-            from mcp.server.fastmcp import FastMCP  # type: ignore[import-not-found]
+            fastmcp_mod = importlib.import_module("mcp.server.fastmcp")
         except ImportError as exc:
             raise RuntimeError(
                 "MCPServer SDK builder requires optional extra: pip install 'agent-harness[mcp-data]'"
             ) from exc
-        mcp_srv = FastMCP("harness-sql-connector")
+        mcp_srv = fastmcp_mod.FastMCP("harness-sql-connector")
         session = h.session(run_id=run_id, task="sql-mcp-connector")
         register_tool = mcp_srv.tool()
 

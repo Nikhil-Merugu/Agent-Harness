@@ -1,6 +1,7 @@
 """Live-mode multi-trial evaluation engine with confidence intervals & offline cassettes."""
 from __future__ import annotations
 
+import importlib
 import json
 import math
 import os
@@ -53,7 +54,7 @@ class LiveModelClient(Protocol):
 
 def _load_openai_client(model: str | None = None) -> tuple[Any, str]:
     try:
-        import openai  # type: ignore[import-not-found]
+        openai = importlib.import_module("openai")
     except ImportError as exc:
         raise RuntimeError(
             "Live OpenAI recording requires the optional extra: pip install 'agent-harness[eval-live]'"
@@ -66,7 +67,7 @@ def _load_openai_client(model: str | None = None) -> tuple[Any, str]:
 
 def _load_anthropic_client(model: str | None = None) -> tuple[Any, str]:
     try:
-        import anthropic  # type: ignore[import-not-found]
+        anthropic = importlib.import_module("anthropic")
     except ImportError as exc:
         raise RuntimeError(
             "Live Anthropic recording requires the optional extra: pip install 'agent-harness[eval-live]'"

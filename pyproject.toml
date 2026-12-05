@@ -55,3 +55,6 @@ src = ["src", "tests", "evals"]
 strict = true
 plugins = ["pydantic.mypy"]
 mypy_path = "src"
+
+[tool.pyrefly]
+search-path = ["src", "."]

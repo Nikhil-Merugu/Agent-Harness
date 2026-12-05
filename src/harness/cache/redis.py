@@ -1,6 +1,7 @@
 """Optional Redis cache backend (`pip install "agent-harness[redis]"`)."""
 from __future__ import annotations
 
+import importlib
 import json
 import time
 from collections.abc import AsyncIterator, Callable
@@ -21,7 +22,7 @@ class AsyncRedisClient(Protocol):
 
 def _load_redis_client(url: str) -> AsyncRedisClient:
     try:
-        import redis.asyncio as aioredis  # type: ignore[import-not-found]
+        aioredis = importlib.import_module("redis.asyncio")
     except ImportError as exc:
         raise RuntimeError(
             "Redis cache requires the optional extra: pip install 'agent-harness[redis]'"

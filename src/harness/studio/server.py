@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
 import json
 import uuid
 from collections.abc import AsyncIterator
@@ -658,12 +659,18 @@ class StudioController:
 def create_fastapi_app(controller: StudioController | None = None) -> Any:
     """Build a FastAPI application (`pip install 'agent-harness[studio]'`)."""
     try:
-        from fastapi import FastAPI, HTTPException, Request  # type: ignore[import-not-found]
-        from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse  # type: ignore[import-not-found]
+        fastapi_mod = importlib.import_module("fastapi")
+        responses_mod = importlib.import_module("fastapi.responses")
     except ImportError as exc:
         raise RuntimeError(
             "FastAPI studio app requires optional extra: pip install 'agent-harness[studio]'"
         ) from exc
+
+    FastAPI = fastapi_mod.FastAPI
+    HTTPException = fastapi_mod.HTTPException
+    HTMLResponse = responses_mod.HTMLResponse
+    JSONResponse = responses_mod.JSONResponse
+    StreamingResponse = responses_mod.StreamingResponse
 
     ctrl = controller or StudioController()
     app: Any = FastAPI(title="agent-harness Studio", version="2.0.0")
@@ -674,9 +681,8 @@ def create_fastapi_app(controller: StudioController | None = None) -> Any:
     async def api_get_providers() -> dict[str, Any]:
         return ctrl.get_providers()
 
-    async def api_save_provider(request: Request) -> dict[str, Any]:
+    async def api_save_provider(body: dict[str, Any]) -> dict[str, Any]:
         try:
-            body = await request.json()
             return await ctrl.save_provider(body)
         except StudioHttpError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
@@ -686,26 +692,26 @@ def create_fastapi_app(controller: StudioController | None = None) -> Any:
     async def api_get_skills() -> dict[str, Any]:
         return ctrl.list_skills()
 
-    async def api_create_skill(request: Request) -> dict[str, Any]:
+    async def api_create_skill(body: dict[str, Any]) -> dict[str, Any]:
         try:
-            return ctrl.create_skill(await request.json())
+            return ctrl.create_skill(body)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     async def api_get_agents() -> dict[str, Any]:
         return ctrl.list_agents()
 
-    async def api_create_agent(request: Request) -> dict[str, Any]:
+    async def api_create_agent(body: dict[str, Any]) -> dict[str, Any]:
         try:
-            return ctrl.create_agent(await request.json())
+            return ctrl.create_agent(body)
         except StudioHttpError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    async def api_start_run(request: Request) -> dict[str, Any]:
+    async def api_start_run(body: dict[str, Any]) -> dict[str, Any]:
         try:
-            return await ctrl.start_run(await request.json())
+            return await ctrl.start_run(body)
         except StudioHttpError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
         except Exception as exc:
@@ -729,9 +735,9 @@ def create_fastapi_app(controller: StudioController | None = None) -> Any:
 
         return StreamingResponse(_gen(), media_type="text/event-stream")
 
-    async def api_resume_run(run_id: str, request: Request) -> dict[str, Any]:
+    async def api_resume_run(run_id: str, body: dict[str, Any]) -> dict[str, Any]:
         try:
-            return await ctrl.resume_run(run_id, await request.json())
+            return await ctrl.resume_run(run_id, body)
         except StudioHttpError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
@@ -935,7 +941,7 @@ def serve_studio(
     """Launch `harness ui`: prefers FastAPI + Uvicorn if installed, else built-in async server."""
     ctrl = StudioController(workspace_dir=workspace_dir)
     try:
-        import uvicorn  # type: ignore[import-not-found]
+        uvicorn = importlib.import_module("uvicorn")
 
         app = create_fastapi_app(ctrl)
         if on_ready is not None:

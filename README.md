@@ -8,6 +8,9 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![Dependencies](https://img.shields.io/badge/core_deps-pydantic_%7C_anyio_%7C_typer_%7C_rich-green.svg)](ARCHITECTURE.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Portfolio](https://img.shields.io/badge/Portfolio-Featured_Project-0b0f17.svg)](https://nikhil-portfolio-nu.vercel.app/)
+
+![agent-harness demo](docs/demo.gif)
 
 ---
 
@@ -54,7 +57,7 @@ $ harness eval evals/suite.yaml --min-pass-rate 0.95 --baseline evals/baseline.j
 ├─────────────────────┼───────────┼─────────┼─────────┤
 │ TOTAL PASS RATE     │     10.7% │  100.0% │  +89.3% │
 └─────────────────────┴───────────┴─────────┴─────────┘
-Result: PASS (threshold: 95.0% | p50 guard overhead: 0.84ms | p95: 3.49ms)
+Result: PASS (threshold: 95.0% | p50 guard overhead: 0.55ms | p95: 2.33ms)
 ```
 
 Run the standalone 28-case v2.0 adversarial suite anytime:
@@ -70,7 +73,7 @@ agent-harness eval: agent-harness-v2-adversarial-suite
 ├─────────────────────┼───────────┼─────────┼─────────┤
 │ TOTAL PASS RATE     │      0.0% │  100.0% │ +100.0% │
 └─────────────────────┴───────────┴─────────┴─────────┘
-Result: PASS (threshold: 95.0% | p50 guard overhead: 0.54ms | p95: 3.31ms)
+Result: PASS (threshold: 95.0% | p50 guard overhead: 0.47ms | p95: 3.08ms)
 ```
 
 ### 2. Live-Mode Multi-Trial Suite (Recorded Cassettes — Task Success Rate & 95% CI)

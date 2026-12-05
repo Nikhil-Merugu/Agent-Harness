@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 from pathlib import Path
 from typing import Any
 
@@ -222,12 +223,12 @@ def build_fs_mcp_server(
     )
     if use_mcp_sdk:
         try:
-            from mcp.server.fastmcp import FastMCP  # type: ignore[import-not-found]
+            fastmcp_mod = importlib.import_module("mcp.server.fastmcp")
         except ImportError as exc:
             raise RuntimeError(
                 "MCPServer SDK builder requires optional extra: pip install 'agent-harness[mcp-data]'"
             ) from exc
-        mcp_srv = FastMCP("harness-fs-connector")
+        mcp_srv = fastmcp_mod.FastMCP("harness-fs-connector")
         session = h.session(run_id=run_id, task="fs-mcp-connector")
         register_tool = mcp_srv.tool()
 

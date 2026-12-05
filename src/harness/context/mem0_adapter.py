@@ -1,6 +1,7 @@
 """Local-first Mem0 memory adapter (`harness[mem0]`) with taint blocking and clean Qdrant close."""
 from __future__ import annotations
 
+import importlib
 from collections.abc import Callable, Sequence
 from enum import StrEnum
 from pathlib import Path
@@ -144,12 +145,12 @@ def build_mem0_config(
 
 def _load_mem0_memory(config: dict[str, Any]) -> Any:
     try:
-        from mem0 import Memory  # type: ignore[import-not-found]
+        mem0_mod = importlib.import_module("mem0")
     except ImportError as exc:
         raise RuntimeError(
             "Local Mem0 adapter requires the optional extra: pip install 'agent-harness[mem0]'"
         ) from exc
-    return Memory.from_config(config)
+    return mem0_mod.Memory.from_config(config)
 
 
 class LocalMem0Adapter:
