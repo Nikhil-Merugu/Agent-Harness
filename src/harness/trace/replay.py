@@ -15,6 +15,7 @@ from harness.core.state import apply_diff, state_hash
 from harness.guards.cycle import CycleDetector
 from harness.trace.events import (
     Event,
+    GuardVerdict,
     ModelProposed,
     RunFinished,
     RunStarted,
@@ -103,12 +104,13 @@ class TraceReplayEngine:
         total_tokens = 0
         tool_calls = 0
 
-        # Group step-scoped events in chronological order
+        # Group step-scoped events in chronological order (flattening multi-turn resets)
         started_by_step: dict[int, ToolStarted] = {}
         finished_by_step: dict[int, ToolFinished] = {}
         step_events: dict[int, list[Event]] = {}
         run_finished_ev: RunFinished | None = None
         max_step = -1
+        turn_offset = 0
 
         for ev in events[1:]:
             if isinstance(ev, RunStarted):
@@ -116,7 +118,9 @@ class TraceReplayEngine:
             if isinstance(ev, RunFinished):
                 run_finished_ev = ev
                 continue
-            step_num = ev.step
+            if isinstance(ev, GuardVerdict) and ev.guard == "turn.continue":
+                turn_offset = max_step + 1
+            step_num = turn_offset + ev.step
             max_step = max(max_step, step_num)
             step_events.setdefault(step_num, []).append(ev)
             if isinstance(ev, ToolStarted):

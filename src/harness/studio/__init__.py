@@ -1,9 +1,33 @@
-"""Local-first Studio Control Plane & web UI (`harness ui`)."""
+"""Local-first Studio Control Plane & separated frontend servers (`harness ui` / `backend` / `frontend`)."""
+from harness.studio.frontend_server import (
+    FrontendServer,
+    read_frontend_asset,
+    resolve_frontend_dir,
+    serve_frontend,
+)
+from harness.studio.health import (
+    check_cache,
+    check_mcp_proxy,
+    check_mem0,
+    check_trace_dlq,
+    evaluate_health,
+    register_health_routes,
+)
+from harness.studio.observability import (
+    HarnessMetrics,
+    OpenTelemetryConfig,
+    OpenTelemetryStatus,
+    configure_opentelemetry,
+)
 from harness.studio.server import (
     AgentCreateRequest,
+    FixtureExportRequest,
+    MemoryCreateRequest,
     ProviderSaveRequest,
+    RunForkRequest,
     RunResumeRequest,
     RunStartRequest,
+    RunTurnRequest,
     SkillCreateRequest,
     StudioController,
     StudioHttpError,
@@ -15,14 +39,32 @@ from harness.studio.server import (
 
 __all__ = [
     "AgentCreateRequest",
+    "FixtureExportRequest",
+    "FrontendServer",
+    "HarnessMetrics",
+    "MemoryCreateRequest",
+    "OpenTelemetryConfig",
+    "OpenTelemetryStatus",
     "ProviderSaveRequest",
+    "RunForkRequest",
     "RunResumeRequest",
     "RunStartRequest",
+    "RunTurnRequest",
     "SkillCreateRequest",
     "StudioController",
     "StudioHttpError",
     "StudioRunRecord",
     "StudioServer",
+    "check_cache",
+    "check_mcp_proxy",
+    "check_mem0",
+    "check_trace_dlq",
+    "configure_opentelemetry",
     "create_fastapi_app",
+    "evaluate_health",
+    "read_frontend_asset",
+    "register_health_routes",
+    "resolve_frontend_dir",
+    "serve_frontend",
     "serve_studio",
 ]

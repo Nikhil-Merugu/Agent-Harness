@@ -1,0 +1,85 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-harness-studio
+  labels:
+    app: agent-harness-studio
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: agent-harness-studio
+  template:
+    metadata:
+      labels:
+        app: agent-harness-studio
+    spec:
+      containers:
+        - name: harness-backend
+          image: ghcr.io/nikhil-merugu/agent-harness:latest
+          command: ["harness", "backend", "--host", "0.0.0.0", "--port", "8080"]
+          ports:
+            - containerPort: 8080
+          env:
+            - name: HARNESS_CACHE_URL
+              value: "redis://redis-cluster-0.redis-headless:6379/0"
+            - name: HARNESS_MEM0_BACKEND
+              value: "cloud"
+            - name: HARNESS_QDRANT_URL
+              value: "http://qdrant.default.svc:6333"
+            - name: HARNESS_REDIS_CLUSTER_NODES
+              value: "redis-cluster-0.redis-headless:6379,redis-cluster-1.redis-headless:6379"
+            - name: HARNESS_MAX_SESSIONS
+              value: "5000"
+            - name: HARNESS_OTEL_SERVICE_NAME
+              value: "agent-harness-studio"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "2Gi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: agent-harness-studio
+spec:
+  selector:
+    app: agent-harness-studio
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: agent-harness-studio-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: agent-harness-studio
+  minReplicas: 3
+  maxReplicas: 12
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70

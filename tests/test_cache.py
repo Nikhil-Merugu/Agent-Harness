@@ -294,3 +294,41 @@ def test_sqlite_cache_sub_5ms_hits_across_high_and_low_repeat_workloads(tmp_path
     all_hits = sorted(high_latencies + low_latencies)
     p95 = all_hits[max(0, int(0.95 * len(all_hits)) - 1)]
     assert p95 < 5.0, f"Expected SQLite cache hit p95 < 5ms, got {p95:.2f}ms"
+
+
+def test_sqlite_pragmas_and_begin_immediate_writer_serialization(tmp_path: Path) -> None:
+    """Verify production PRAGMAs and explicit `BEGIN IMMEDIATE` + mutex write serialization."""
+    db_path = tmp_path / "wal_strict.db"
+    cache = SQLiteCache(db_path)
+
+    traced_sql: list[str] = []
+    cache._conn.set_trace_callback(traced_sql.append)
+    try:
+        assert cache._conn.isolation_level is None
+        assert cache._conn.execute("PRAGMA busy_timeout;").fetchone()[0] == 5000
+        assert cache._conn.execute("PRAGMA cache_size;").fetchone()[0] == -64000
+        assert str(cache._conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower() == "wal"
+        # SQLite synchronous=NORMAL corresponds to integer 1
+        assert cache._conn.execute("PRAGMA synchronous;").fetchone()[0] == 1
+
+        entry = CacheEntry(
+            cache_key="imm_1",
+            tool_name="calc",
+            tool_version="1",
+            side_effect=SideEffect.PURE,
+            output={"v": 7},
+            created_at_ms=1_000,
+            expires_at_ms=None,
+        )
+        anyio.run(cache.set, entry)
+        assert not cache._conn.in_transaction
+        assert any(s.strip().upper() == "BEGIN IMMEDIATE" for s in traced_sql)
+
+        traced_sql.clear()
+        got = anyio.run(cache.get, "imm_1")
+        assert got is not None and got.output == {"v": 7}
+        assert not cache._conn.in_transaction
+        assert any(s.strip().upper() == "BEGIN IMMEDIATE" for s in traced_sql)
+    finally:
+        cache._conn.set_trace_callback(None)
+        anyio.run(cache.close)

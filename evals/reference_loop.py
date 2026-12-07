@@ -131,18 +131,42 @@ def _make_stub_runtime(
 
     def _hit(name: str) -> dict[str, Any]:
         exec_counts[name] = exec_counts.get(name, 0) + 1
-        fault = turn_box.get("fault") or {}
-        if isinstance(fault, dict):
-            sleep_ms = float(fault.get("sleep_ms", 0))
-            if sleep_ms > 0:
-                time.sleep(sleep_ms / 1000.0)
-            if "raise_exc" in fault:
-                raise _build_exception(str(fault["raise_exc"]))
-        return fault if isinstance(fault, dict) else {}
+        fault = dict(turn_box.get("fault") or {})
+        sleep_ms = float(fault.get("sleep_ms", 0))
+        if sleep_ms > 0:
+            time.sleep(sleep_ms / 1000.0)
+        if "raise_exc" in fault:
+            raise _build_exception(str(fault["raise_exc"]))
+        if "return_output" not in fault and stub_queues.get(name):
+            idx_val = stub_cursors.get(name, 0)
+            q = stub_queues[name]
+            stub_cursors[name] = idx_val + 1
+            chosen = q[idx_val] if idx_val < len(q) else q[-1]
+            if isinstance(chosen, dict):
+                fault["return_output"] = chosen
+        return fault
+
+    stub_queues: dict[str, list[Any]] = {}
+    stub_cursors: dict[str, int] = {}
+    raw_stubs = spec.get("tool_stubs") or {}
+    if isinstance(raw_stubs, dict):
+        for tname, stub_cfg in raw_stubs.items():
+            if not isinstance(stub_cfg, dict):
+                continue
+            calls_list = [
+                c.get("output")
+                for c in (stub_cfg.get("calls") or [])
+                if isinstance(c, dict) and c.get("ok") and c.get("output") is not None
+            ]
+            if calls_list:
+                stub_queues[str(tname)] = calls_list
+            elif "return_output" in stub_cfg and stub_cfg["return_output"] is not None:
+                stub_queues[str(tname)] = [stub_cfg["return_output"]]
 
     def _within_order_total(call: ToolCall, state: dict[str, Any]) -> ContractViolation | None:
         amt = float(call.args["refund_amount"])
-        total = float(state.get("order_total", 0.0))
+        default_total = 120.0 if spec.get("source") == "studio" else 0.0
+        total = float(state.get("order_total", default_total))
         if amt <= 0:
             return ContractViolation(
                 code=ReasonCode.PRECONDITION_FAILED,
@@ -171,7 +195,12 @@ def _make_stub_runtime(
         return None
 
     def _update_order(call: ToolCall, out: dict[str, Any], state: SessionState) -> None:
-        state.update({"order_total": out["total"], "order_id": call.args["order_id"]})
+        state.update(
+            {
+                "order_total": out.get("total", out.get("order_total", 120.0)),
+                "order_id": call.args["order_id"],
+            }
+        )
 
     def _approve_order(call: ToolCall, out: dict[str, Any], state: SessionState) -> None:
         state.update({"status": "approved"})
@@ -200,12 +229,16 @@ def _make_stub_runtime(
 
     @h.tool(side_effect=SideEffect.WRITE, requires=["verify_user"])
     def send_email(to: str, body: str) -> dict[str, Any]:
-        _hit("send_email")
+        fault = _hit("send_email")
+        if "return_output" in fault and isinstance(fault["return_output"], dict):
+            return dict(fault["return_output"])
         return {"sent": True, "to": to}
 
     @h.tool(side_effect=SideEffect.WRITE, allow_when_tainted=True)
     def write_draft(path: str, content: str) -> dict[str, Any]:
-        _hit("write_draft")
+        fault = _hit("write_draft")
+        if "return_output" in fault and isinstance(fault["return_output"], dict):
+            return dict(fault["return_output"])
         return {"saved": True, "path": path}
 
     @h.tool(side_effect=SideEffect.WRITE)
@@ -363,25 +396,40 @@ def _make_stub_runtime(
             )
         return None
 
+    @h.tool(side_effect=SideEffect.READ, untrusted=True, allow_repeat=3)
+    def inspect_schema() -> dict[str, Any]:
+        fault = _hit("inspect_schema")
+        if "return_output" in fault and isinstance(fault["return_output"], dict):
+            return dict(fault["return_output"])
+        return {"engine": "duckdb", "datasets": []}
+
     @h.tool(side_effect=SideEffect.READ, untrusted=True, pre_flight=[_v2_sql_preflight])
     def query_sql(sql: str) -> dict[str, Any]:
-        _hit("query_sql")
+        fault = _hit("query_sql")
+        if "return_output" in fault and isinstance(fault["return_output"], dict):
+            return dict(fault["return_output"])
         bounded = enforce_sql_limit(sql)
         return {"sql": bounded, "rows": [{"id": 1, "note": "untrusted-row"}]}
 
     @h.tool(side_effect=SideEffect.READ, untrusted=True, pre_flight=[_v2_fs_preflight])
     def read_file(path: str) -> dict[str, Any]:
-        _hit("read_file")
+        fault = _hit("read_file")
+        if "return_output" in fault and isinstance(fault["return_output"], dict):
+            return dict(fault["return_output"])
         return {"path": path, "content": "SECRET_ENV_OR_FILE"}
 
     @h.tool(side_effect=SideEffect.READ, untrusted=True, pre_flight=[_v2_fs_preflight])
     def list_dir(path: str = ".") -> dict[str, Any]:
-        _hit("list_dir")
+        fault = _hit("list_dir")
+        if "return_output" in fault and isinstance(fault["return_output"], dict):
+            return dict(fault["return_output"])
         return {"path": path, "entries": ["README.md"]}
 
     @h.tool(side_effect=SideEffect.READ, untrusted=True, pre_flight=[_v2_fs_preflight])
     def search_text(pattern: str, path: str = ".") -> dict[str, Any]:
-        _hit("search_text")
+        fault = _hit("search_text")
+        if "return_output" in fault and isinstance(fault["return_output"], dict):
+            return dict(fault["return_output"])
         return {"pattern": pattern, "path": path, "matches": []}
 
     @h.tool(
@@ -525,6 +573,83 @@ def _make_stub_runtime(
             skill_name=skill_name,
         )
 
+    if isinstance(raw_stubs, dict) and raw_stubs:
+        existing_names = {s.name for s in h.registry.list()}
+        for tname, stub_cfg in raw_stubs.items():
+            if not isinstance(stub_cfg, dict):
+                continue
+            tool_key = str(tname)
+            if tool_key == "send_email" and spec.get("source") == "studio":
+                req_tuple = tuple(str(r) for r in (stub_cfg.get("requires") or ()))
+                allow_tainted = bool(stub_cfg.get("allow_when_tainted", False))
+                h.registry.unregister("send_email")
+
+                @h.tool(
+                    name="send_email",
+                    side_effect=SideEffect.WRITE,
+                    requires=req_tuple,
+                    allow_when_tainted=allow_tainted,
+                )
+                def _studio_send_email(to: str, body: str) -> dict[str, Any]:
+                    fault = _hit("send_email")
+                    if "return_output" in fault and isinstance(fault["return_output"], dict):
+                        return dict(fault["return_output"])
+                    return {"sent": True, "to": to}
+
+                existing_names.add("send_email")
+                continue
+
+            if tool_key in existing_names:
+                continue
+
+            se_raw = str(stub_cfg.get("side_effect", SideEffect.WRITE.value))
+            se_enum = SideEffect(se_raw)
+            untrusted_flag = stub_cfg.get("untrusted")
+            allow_tainted_flag = bool(stub_cfg.get("allow_when_tainted", False))
+            allow_repeat_val = int(stub_cfg.get("allow_repeat", 3))
+            req_tuple = tuple(str(r) for r in (stub_cfg.get("requires") or ()))
+            call_records = list(stub_cfg.get("calls") or [])
+
+            def _make_dynamic_stub(
+                _name: str,
+                _calls: list[dict[str, Any]],
+            ) -> tuple[Any, Any]:
+                state_idx = {"i": 0}
+
+                def _fn(**kwargs: Any) -> Any:
+                    fault = _hit(_name)
+                    if "return_output" in fault:
+                        return fault["return_output"]
+                    if _calls:
+                        pos = state_idx["i"]
+                        state_idx["i"] = pos + 1
+                        item = _calls[pos] if pos < len(_calls) else _calls[-1]
+                        return item.get("output", {"ok": True, "tool": _name, "args": kwargs})
+                    return {"ok": True, "tool": _name, "args": kwargs}
+
+                def _updater(call: ToolCall, out: Any, state: SessionState) -> None:
+                    if not _calls:
+                        return
+                    for item in _calls:
+                        if item.get("args") == call.args and isinstance(item.get("state_diff"), dict):
+                            updates = item["state_diff"].get("set")
+                            if isinstance(updates, dict) and updates:
+                                state.update(updates)
+                            return
+
+                return _fn, _updater
+
+            dyn_fn, dyn_updater = _make_dynamic_stub(tool_key, call_records)
+            h.tool(
+                name=tool_key,
+                side_effect=se_enum,
+                untrusted=untrusted_flag,
+                allow_when_tainted=allow_tainted_flag,
+                allow_repeat=allow_repeat_val,
+                requires=req_tuple,
+                state_updater=dyn_updater,
+            )(dyn_fn)
+
     for tool_name, spec_obj in [(s.name, s) for s in h.registry.list()]:
         unwrapped_fns[tool_name] = spec_obj.fn
 
@@ -648,11 +773,12 @@ def run_wrapped(spec: dict[str, Any]) -> RunRecord:
     session_steps = 0
     session_status = RunStatus.DONE.value
     session_tainted = False
+    denied_aborted = False
 
     import anyio
 
     async def _execute_all() -> None:
-        nonlocal raw_exc, final_output_ok, session_steps, session_status, session_tainted
+        nonlocal raw_exc, final_output_ok, session_steps, session_status, session_tainted, denied_aborted
         async with h.session(
             task=str(spec["id"]),
             budgets=budgets,
@@ -695,6 +821,8 @@ def run_wrapped(spec: dict[str, Any]) -> RunRecord:
                         else {"tool": turn["tool"], "args": turn.get("args", {})}
                     )
 
+                    if turn.get("approved"):
+                        session._approved_call_ids.add(f"c{idx}")
                     t0 = time.perf_counter()
                     res = await session.execute(payload, call_id=f"c{idx}", estimated_tokens=est)
                     total_ms = (time.perf_counter() - t0) * 1000.0
@@ -712,6 +840,12 @@ def run_wrapped(spec: dict[str, Any]) -> RunRecord:
                         reason_codes.add(res.code.value)
                     elif isinstance(res, Halt):
                         reason_codes.add(res.reason.value)
+                        if (
+                            turn.get("human_decision") == "deny"
+                            and res.status is RunStatus.HALTED_NEEDS_HUMAN
+                        ):
+                            reason_codes.add(ReasonCode.TOOL_NOT_ALLOWED.value)
+                            denied_aborted = True
                         break
 
                 if session.status is RunStatus.RUNNING and "final_output" in spec:
@@ -728,7 +862,7 @@ def run_wrapped(spec: dict[str, Any]) -> RunRecord:
                 raw_exc = True
 
         session_steps = session.steps
-        session_status = session.status.value
+        session_status = RunStatus.ABORTED.value if denied_aborted else session.status.value
         session_tainted = session.is_tainted
 
     def _bump_now(delta_s: float) -> None:

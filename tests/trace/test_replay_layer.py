@@ -109,3 +109,41 @@ def test_paired_trace_events_and_zero_spend_mem0_cli_replay(tmp_path: Path) -> N
     )
     assert cli_res.exit_code == 0, cli_res.output
     assert live_calls == before_calls
+
+
+def test_async_jsonl_sink_batched_nonblocking_and_replay(tmp_path: Path) -> None:
+    """Verify `AsyncJsonlSink`, `async_trace=True`, `read_trace_async`, and high-burst replay."""
+    from harness import AsyncJsonlSink, Budgets, read_trace_async
+    from harness.trace import RunFinished, RunStarted, TraceReplayEngine
+
+    trace_dir = tmp_path / "async_traces"
+    h = Harness(trace_dir=trace_dir, budgets=Budgets(max_steps=100, max_tool_calls=100))
+
+    @h.tool(side_effect=SideEffect.PURE, allow_repeat=100)
+    def fast_step(i: int) -> dict[str, int]:
+        return {"i": i}
+
+    async def _exercise() -> str:
+        async with h.session(task="burst async trace", async_trace=True) as sess:
+            assert isinstance(sess._tracer._sink, AsyncJsonlSink)
+            for idx in range(50):
+                res = await sess.execute(
+                    ToolCall(call_id=f"c_{idx}", tool="fast_step", args={"i": idx})
+                )
+                assert isinstance(res, Ok)
+            rid = sess.run_id
+        # Exiting `async with` drained and closed AsyncJsonlSink without dropping events.
+        events = await read_trace_async(trace_dir / f"{rid}.jsonl", run_id=rid)
+        assert isinstance(events[0], RunStarted)
+        assert isinstance(events[-1], RunFinished)
+        started_ids = [e.call.call_id for e in events if isinstance(e, ToolStarted)]
+        finished_ids = [e.call_id for e in events if isinstance(e, ToolFinished)]
+        assert started_ids == [f"c_{i}" for i in range(50)]
+        assert finished_ids == [f"c_{i}" for i in range(50)]
+
+        rep = await TraceReplayEngine().replay(events, from_step=25)
+        assert rep.final_status == "done"
+        assert len(rep.steps) == 50
+        return rid
+
+    anyio.run(_exercise)

@@ -16,15 +16,20 @@ from harness import (
     ContractViolation,
     Halt,
     Harness,
+    LocalMem0Adapter,
+    MemoryType,
     Ok,
     ReasonCode,
     RunStatus,
     Session,
     SideEffect,
     ToolCall,
+    read_trace,
 )
 from harness.core.hashing import args_hash, canonical_json
 from harness.guards import CircuitBreaker
+from harness.trace.events import RunStarted
+from harness.trace.replay import TraceReplayEngine
 
 
 class _CountArgs(BaseModel):
@@ -228,3 +233,134 @@ def test_budgets_mocked_wall_time_loops_breaker_and_checkpoints(tmp_path: Path) 
             assert isinstance(res, Ok)
 
     anyio.run(_run_ckpt)
+
+
+def test_multi_turn_conversational_session_persistence(tmp_path: Path) -> None:
+    """Turn 1 DONE -> continue_turn preserves state, taint, Mem0 & trace, resets step/repair."""
+    trace_dir = tmp_path / "mt_traces"
+    h = Harness(
+        budgets=Budgets(max_steps=3, max_tool_calls=10, max_repairs=1),
+        trace_dir=trace_dir,
+    )
+
+    class _MemStore:
+        def __init__(self) -> None:
+            self.rows = [
+                {
+                    "id": "m1",
+                    "memory": "VIP customers prefer priority handling",
+                    "score": 0.98,
+                    "metadata": {"memory_type": "user_preference"},
+                }
+            ]
+            self.vector_store = self
+            self.client = self
+
+        def close(self) -> None:
+            pass
+
+        def add(self, messages: Any, *, user_id: str, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+            return {"id": "m2", "user_id": user_id, "metadata": metadata or {}}
+
+        def search(self, query: str, *, user_id: str, limit: int = 5, filters: dict[str, Any] | None = None) -> dict[str, Any]:
+            return {"results": self.rows[:limit]}
+
+    @h.tool(side_effect=SideEffect.READ, untrusted=False)
+    def verify_user(uid: str) -> dict[str, Any]:
+        return {"uid": uid, "verified": True}
+
+    @h.tool(side_effect=SideEffect.READ, untrusted=True, state_updater=lambda _c, out, st: st.update({"doc": out["doc"]}))
+    def fetch_web_doc(doc_id: str) -> dict[str, Any]:
+        return {"doc": f"external:{doc_id}"}
+
+    @h.tool(side_effect=SideEffect.WRITE, requires=["verify_user"], allow_when_tainted=True)
+    def save_draft(note: str) -> dict[str, str]:
+        return {"note": note}
+
+    @h.tool(side_effect=SideEffect.WRITE, requires=["verify_user"], allow_when_tainted=False)
+    def send_wire(amount: int) -> dict[str, int]:
+        return {"sent": amount}
+
+    mem0 = LocalMem0Adapter(memory=_MemStore())
+
+    async def _run() -> None:
+        with h.session(task="Turn 1: verify & read doc", run_id="chat_thread_1") as s1:
+            assert s1.turn == 1
+            mem_hits = mem0.search("VIP", session=s1)
+            assert len(mem_hits) == 1
+
+            # Trigger 1 recoverable schema repair so repairs == 1 before valid call
+            rep = await s1.execute('{"call_id": "bad1", "tool": "verify_user", "args": {}}')
+            assert isinstance(rep, ContractViolation)
+            assert rep.code is ReasonCode.SCHEMA_INVALID
+            assert s1.repairs == 1
+
+            assert isinstance(await s1.execute(ToolCall(call_id="t1_1", tool="verify_user", args={"uid": "u9"})), Ok)
+            assert isinstance(await s1.execute(ToolCall(call_id="t1_2", tool="fetch_web_doc", args={"doc_id": "d1"})), Ok)
+            assert s1.steps == 3
+            assert s1.is_tainted is True
+            turn1_hash = s1.state.hash()
+
+        turn1_ckpt = s1.last_checkpoint
+        assert turn1_ckpt is not None
+        assert turn1_ckpt["status"] == RunStatus.DONE.value
+
+        # Single-task from_checkpoint() still forbids DONE directly
+        with pytest.raises(ValueError, match="not resumable"):
+            Session.from_checkpoint(h.registry, turn1_ckpt)
+
+        # Turn 2 continues the SAME thread on the cumulative JSONL trace
+        from harness.trace.writer import JsonlSink
+
+        trace_path = trace_dir / "chat_thread_1.jsonl"
+        prior = read_trace(trace_path, run_id="chat_thread_1")
+        sink2 = JsonlSink(trace_path, mode="a")
+        s2 = h.continue_turn(
+            turn1_ckpt,
+            task="Turn 2: draft summary and verify preserved invariants",
+            prior_events=prior,
+            sink=sink2,
+            _owns_sink=True,
+        )
+        with s2:
+            assert s2.turn == 2
+            assert s2.run_id == "chat_thread_1"
+            assert s2.steps == 0      # per-turn step counter reset
+            assert s2.repairs == 0    # per-turn repair counter reset
+            assert s2.is_tainted is True
+            assert s2.state.hash() == turn1_hash
+            assert len(s2.mem0_context) == 1
+            assert s2.mem0_context[0]["content"] == "VIP customers prefer priority handling"
+
+            # Verify repair counter reset works (1 repair allowed in Turn 2 too)
+            rep2 = await s2.execute('{"call_id": "bad2", "tool": "save_draft", "args": {}}')
+            assert isinstance(rep2, ContractViolation)
+            assert rep2.code is ReasonCode.SCHEMA_INVALID
+            assert s2.repairs == 1
+
+            # Tainted write blocked even in Turn 2
+            blocked_wire = await s2.execute(ToolCall(call_id="t2_w", tool="send_wire", args={"amount": 50}))
+            assert isinstance(blocked_wire, ContractViolation)
+            assert blocked_wire.code is ReasonCode.TAINTED_WRITE_BLOCKED
+
+            # Mem0 add blocked in Turn 2 due to preserved taint
+            blocked_mem = mem0.add("poisoned lesson", memory_type=MemoryType.DOMAIN_FACT, session=s2)
+            assert isinstance(blocked_mem, ContractViolation)
+            assert blocked_mem.code is ReasonCode.TAINTED_WRITE_BLOCKED
+
+            # Prereq verify_user carried over from Turn 1 unlocks save_draft in Turn 2
+            ok_draft = await s2.execute(ToolCall(call_id="t2_1", tool="save_draft", args={"note": "safe"}))
+            assert isinstance(ok_draft, Ok)
+            assert s2.steps == 3
+
+        # Verify cumulative trace has strictly monotonic seq, single RunStarted, and clean replay
+        all_events = read_trace(trace_path, run_id="chat_thread_1")
+        assert sum(1 for e in all_events if isinstance(e, RunStarted)) == 1
+        assert [e.seq for e in all_events] == list(range(len(all_events)))
+        replayed = await TraceReplayEngine().replay(all_events, from_step=3)
+        assert replayed.final_status == RunStatus.DONE.value
+        assert replayed.state_at_from_step["doc"] == "external:d1"
+        assert replayed.tainted_at_from_step is True
+        assert len(replayed.steps) == 3
+
+    anyio.run(_run)

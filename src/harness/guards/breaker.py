@@ -66,13 +66,17 @@ class CircuitBreaker:
         return self._entry(tool).state
 
     def check(self, ctx: GuardContext) -> Verdict:
-        tool = ctx.call.tool
-        entry = self._entry(tool)
         cooldown_ms = (
             ctx.spec.breaker_cooldown_ms
             if ctx.spec.breaker_cooldown_ms is not None
             else self._default_cooldown_ms
         )
+        return self.allow_key(ctx.call.tool, cooldown_ms=cooldown_ms)
+
+    def allow_key(self, key: str, *, cooldown_ms: int | None = None) -> Verdict:
+        """Check whether calls for `key` (tool or provider) may proceed."""
+        entry = self._entry(key)
+        resolved_cooldown = cooldown_ms if cooldown_ms is not None else self._default_cooldown_ms
 
         if entry.state is BreakerState.CLOSED:
             return Verdict.allow()
@@ -80,11 +84,11 @@ class CircuitBreaker:
         if entry.state is BreakerState.OPEN:
             assert entry.opened_at is not None
             elapsed_ms = (self._monotonic() - entry.opened_at) * 1000.0
-            if elapsed_ms < cooldown_ms:
-                remaining_ms = max(0, int(cooldown_ms - elapsed_ms))
+            if elapsed_ms < resolved_cooldown:
+                remaining_ms = max(0, int(resolved_cooldown - elapsed_ms))
                 return Verdict.reject(
                     ReasonCode.CIRCUIT_OPEN,
-                    f"Circuit breaker open for '{tool}' ({remaining_ms}ms cooldown remaining)",
+                    f"Circuit breaker open for '{key}' ({remaining_ms}ms cooldown remaining)",
                 )
             entry.state = BreakerState.HALF_OPEN
             entry.probe_in_flight = True
@@ -94,7 +98,7 @@ class CircuitBreaker:
         if entry.probe_in_flight:
             return Verdict.reject(
                 ReasonCode.CIRCUIT_OPEN,
-                f"Circuit breaker half-open probe already in flight for '{tool}'",
+                f"Circuit breaker half-open probe already in flight for '{key}'",
             )
         entry.probe_in_flight = True
         return Verdict.allow()

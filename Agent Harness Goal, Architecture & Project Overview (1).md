@@ -53,7 +53,7 @@ Beyond type validation, the harness enforces **semantic invariants and state pre
 ### C. Canonical input-hash caching and replay
 
 - Tool arguments are normalized (sorted keys, no whitespace, NaN rejected) and hashed together with the tool name and version.
-- Cached outputs are served in under 5 ms. SQLite (standard library) is the default store; Redis is an optional extra.
+- Cached outputs are served in under 5 ms. SQLite WAL (`busy_timeout=5000`, `cache_size=-64000`, `synchronous=NORMAL`, writer mutex + `BEGIN IMMEDIATE` serialization) is the default store for single-server deployments; `RedisCache` (`agent-harness[redis]`) supports distributed/multi-instance deployments.
 - Every run writes an immutable, step-by-step trace: inputs, state diff, cache hit or miss, latency, token cost.
 - `harness replay <run_id> --from-step N` rebuilds state at step N and replays earlier steps from recorded snapshots. Tool replay always works. Zero-LLM-spend replay additionally requires model turns to be recorded, through an optional `session.record_model_turn()` hook or the reference loop.
 
@@ -91,9 +91,14 @@ Beyond type validation, the harness enforces **semantic invariants and state pre
 - `spawn_agent(role, task, skill_name)` (`src/harness/agents/`) instantiating isolated child `Session` instances that carve out bounded fractions (e.g. <= 40% of remaining steps/tokens) of parent budgets, inherit `parent.is_tainted`, and link `parent_run_id` in traces.
 - Pre-`DONE` Goal-Check Verifier validating final output against optional Pydantic schema + custom post-condition predicate (`REPAIR` on incomplete work).
 
-### I. Local Web Studio & Execution Modes (v2.0 — Milestone 14)
+### I. Separated Studio Control Plane, DeepSeek-Style UI & Execution Modes (v2.0 — Milestone 14 + Studio Upgrades)
 
-- FastAPI studio control plane (`pip install "agent-harness[studio]"`, `harness ui`) with BYOK provider config, skill/agent authoring, live SSE trace tailing, checkpoint Approve/Edit Args/Deny workflow, and one-click replay inspection.
+- Separated architecture: Framework-independent FastAPI + zero-dependency async HTTP/SSE backend (`src/harness/studio/server.py`, launched via `harness backend`) and standalone modular ES-module dark DeepSeek-style UI (`frontend/` + `src/harness/studio/frontend_server.py`, launched via `harness frontend --api-url ...`, or combined via `harness ui`).
+- DeepSeek-style Chat UI: Left collapsible sidebar (`+ New Run`, searchable `.harness/traces/*.jsonl` run history, `SKILL.md` / Agent selector, bottom BYOK Vault & Mem0 viewer); central timeline with collapsible `<think>` reasoning accordion, inline guard/tool verdict pills (`PURE`, `READ [TAINTED]`, `WRITE`, `OK`, `CACHE HIT`, `REPAIR`, `BLOCKED`), inline `SUPERVISED` human-approval editor (`Approve` / `Edit & Run` / `Deny`), bottom pill composer (`plan` / `supervised` / `autonomous` toggles, model selector, drag-and-drop / `@` dataset mentions); and collapsible right **Harness X-Ray** drawer (live budget gauges, `SessionState` JSON diff viewer, Fork & Replay from Step N, and one-click **"Save as Eval Fixture"**).
+- **Multi-Turn Conversational Persistence:** `Session.continue_turn()`, `Harness.continue_turn()`, and `Checkpoint.turn` / `mem0_context` preserve `session.state`, `is_tainted`, Mem0 context, and cumulative trace history across follow-up chat turns while resetting per-turn step/repair counters.
+- **Multiplexed SSE Stream (`GET /api/runs/{run_id}/stream`):** Streams live `ProviderRegistry.stream_chat()` `reasoning_delta` and `token_delta` chunks alongside typed `harness_event` trace events over one persistent connection with `Last-Event-ID` reconnect support.
+- **Workspace File & Dataset Drop-In (`src/harness/plugins/data/datasets.py`):** Drag-and-drop or `@filename` mentions mount `.csv`, `.parquet`, `.duckdb`, and code directories into sandboxed `mcp-sql` / `mcp-fs`, injecting schema metadata into `session.state` with full SQL DDL/DML and path-traversal protection.
+- **One-Click Regression Fixture Export (`POST /api/runs/{run_id}/export-fixture`):** Exports completed or halted chat threads (recorded `model_turns`, `tool_stubs`, `turns`, and machine-readable `ReasonCode` / trace invariants) directly into `evals/fixtures/` YAML ready for `harness eval`.
 - Kernel-enforced execution modes: `plan` (rejects all `WRITE` with `TOOL_NOT_ALLOWED`), `supervised` (pauses into `HALTED_NEEDS_HUMAN` on `WRITE` or tainted actions), and `autonomous`.
 
 ## 4. Architecture
@@ -202,6 +207,7 @@ The headline numbers in early planning notes (for example "62% to 96%" and "40% 
 ```
 agent-harness/
   pyproject.toml
+  frontend/    index.html  config.js  css/studio.css  js/ (api.js render.js app.js)
   src/harness/
     core/      models.py  state.py  hashing.py  session.py  errors.py
     tools/     registry.py  executor.py  decorator.py
@@ -212,13 +218,13 @@ agent-harness/
     adapters/  mcp_proxy.py
     providers/ vault.py  registry.py  openai_compat.py  anthropic.py
     context/   assembler.py  mem0_adapter.py
-    plugins/   data/  sql_server.py  fs_server.py
+    plugins/   data/  datasets.py  sql_server.py  fs_server.py
     skills/    loader.py  runtime.py
     agents/    spawner.py  goal_check.py
-    studio/    server.py  static/
+    studio/    server.py  frontend_server.py
     cli/       main.py
   evals/       runner.py  assertions.py  metrics.py  gate.py  live.py  cache_bench.py
-    fixtures/  malformed/  tools/  adversarial/  control/  live/  v2/
+    fixtures/  malformed/  tools/  adversarial/  control/  live/  v2/  exported/
     cassettes/
     reference_loop.py
   examples/
@@ -246,11 +252,11 @@ Core dependencies stay minimal: `pydantic>=2`, `anyio`, `typer`, `rich`, `pyyaml
 | 8 | `harness replay --from-step N` | Done |
 | 9 | MCP proxy | Done |
 | 10 | Live-mode benchmark cassettes, `ARCHITECTURE.md`, `README.md`, `bench-cache` | Done |
-| 11 | BYOK provider router, 4-slot context assembler, local Mem0 persistence | Planned (v2.0) |
-| 12 | MCP data connectors (guarded SQL/DuckDB & sandboxed filesystem) | Planned (v2.0) |
-| 13 | Declarative `SKILL.md` loader, bounded sub-agents, Goal-Check verifier | Planned (v2.0) |
-| 14 | FastAPI studio control plane, `harness ui`, Plan/Supervised/Autonomous modes | Planned (v2.0) |
-| 15 | v2.0 adversarial eval suite (25+ `evals/fixtures/v2/`), docs & UI demo | Planned (v2.0) |
+| 11 | BYOK provider router, 4-slot context assembler, local Mem0 persistence | Done |
+| 12 | MCP data connectors (guarded SQL/DuckDB & sandboxed filesystem) | Done |
+| 13 | Declarative `SKILL.md` loader, bounded sub-agents, Goal-Check verifier | Done |
+| 14 | Separated Studio control plane (`harness backend` / `frontend` / `ui`), DeepSeek-style UI, multi-turn sessions, SSE multiplexer, `@` dataset mounting & one-click fixture export | Done |
+| 15 | v2.0 adversarial eval suite (28 `evals/fixtures/v2/` cases), docs & Studio suite | Done |
 
 The CLI and gate (milestone 6) are deliberately kept ahead of caching (milestone 7) and MCP (milestone 9): getting `harness eval` and the 50-case chaos suite passing CI at milestone 6 yields a working, benchmarked artifact early for sharing terminal demos while finishing milestones 7–10.
 
@@ -390,17 +396,18 @@ Must satisfy:
 
 Exit Gate (M13): Child agents cannot exceed parent budgets, and tainted parent state propagates to child sessions.
 
-### Phase 11: Studio Control Plane & Execution Modes (Milestone 14 — v2.0)
+### Phase 11: Separated Studio Control Plane, Multi-Turn Sessions & DeepSeek-Style UI (Milestone 14 — Done)
 
-Goal: Ship a local-first web studio (`pip install "agent-harness[studio]"`, launched via `harness ui`).
+Goal: Ship a separated backend API + dark DeepSeek-style Studio UI (`pip install "agent-harness[studio]"`) supporting multi-turn conversations, live streaming, dataset drop-in, and one-click CI fixture export.
 
 Must satisfy:
 
-- Control plane API (`src/harness/studio/server.py`) exposes `POST /api/providers`, `GET /api/skills`, `POST /api/agents`, `POST /api/runs`, `GET /api/runs/{run_id}/stream` (SSE tailing JSONL traces), and `POST /api/runs/{run_id}/resume`.
+- Control plane API (`src/harness/studio/server.py`) exposes `POST /api/providers`, `GET/POST /api/skills`, `GET/POST /api/agents`, `GET /api/tools`, `GET /api/workspace/files`, `POST /api/workspace/mount`, `POST /api/workspace/upload`, `GET/POST /api/memories`, `GET/POST /api/runs`, `GET /api/runs/{run_id}/stream` (multiplexing `reasoning_delta`, `token_delta`, and typed `harness_event`), `POST /api/runs/{run_id}/resume`, `GET /api/runs/{run_id}/replay`, `POST /api/runs/{run_id}/fork`, `POST /api/runs/{run_id}/turn` (multi-turn continuation), and `POST /api/runs/{run_id}/export-fixture` (`evals/fixtures/` YAML export).
+- Separated servers: `harness backend` (`--api-only` + CORS) + `harness frontend --api-url ...` (`frontend/` + `src/harness/studio/frontend_server.py`), alongside unified `harness ui`.
 - Kernel-enforced execution modes: `plan` (rejects all `SideEffect.WRITE` with `TOOL_NOT_ALLOWED`), `supervised` (pauses on `SideEffect.WRITE` or tainted actions with `HALTED_NEEDS_HUMAN` for Approve / Edit Args / Deny), and `autonomous`.
-- Single-page frontend (`src/harness/studio/static/`) with Provider/BYOK Settings, Mode & Skill/Agent Picker, Live Guard & Trace Timeline, and One-Click Replay Inspector.
+- Standalone frontend (`frontend/index.html`, `frontend/css/studio.css`, `frontend/js/{api,render,app}.js`) with collapsible run-history sidebar, BYOK & Mem0 modal, collapsible `<think>` blocks, inline guard/tool pills, `@` / drag-and-drop dataset mounting, and collapsible **Harness X-Ray** drawer (Budget gauges, state diff viewer, Fork & Replay from Step N, and "Save as Eval Fixture").
 
-Exit Gate (M14): User runs `harness ui`, saves a BYOK/Ollama config, triggers a `WRITE` call in `SUPERVISED` mode, approves it in UI, and replays the run from step 2.
+Exit Gate (M14): User starts separated or unified Studio (`harness backend` + `harness frontend` or `harness ui`), saves a BYOK/Ollama config, triggers and approves a `WRITE` call in `SUPERVISED` mode, continues a multi-turn thread, forks/replays from step N, and exports the thread as a passing `harness eval` fixture.
 
 ### Phase 12: v2.0 Adversarial Eval Suite & Docs (Milestone 15 — v2.0)
 

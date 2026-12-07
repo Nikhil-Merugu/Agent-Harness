@@ -1,0 +1,11 @@
+# Single-server continuous SQLite WAL replication config for Litestream:
+#   litestream replicate -config examples/deploy/litestream.yml
+dbs:
+  - path: .harness/cache.db
+    replicas:
+      - type: s3
+        bucket: ${HARNESS_BACKUP_BUCKET}
+        path: litestream/agent-harness/cache
+        region: us-east-1
+        sync-interval: 1s
+        retention: 72h

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import importlib
+import inspect
 import json
 import operator
 import sys
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 
 import anyio
+import anyio.lowlevel
 import yaml
 from anyio.abc import Process, SocketStream
 from pydantic import BaseModel, ConfigDict, Field, create_model, field_validator
@@ -61,6 +63,10 @@ class MCPToolDescriptor:
     name: str
     description: str = ""
     input_schema: dict[str, Any] = field(default_factory=_default_input_schema)
+
+
+class MCPUnavailableError(RuntimeError):
+    """Raised when an upstream MCP server is unreachable or times out."""
 
 
 class MCPUpstream(Protocol):
@@ -234,6 +240,8 @@ class SubprocessMCPUpstream:
                 with contextlib.suppress(Exception):
                     proc.terminate()
                 await proc.aclose()
+                with contextlib.suppress(Exception):
+                    await anyio.lowlevel.checkpoint()
 
 
 def _extract_mcp_tool_result(tool_name: str, result: dict[str, Any]) -> Any:
@@ -416,11 +424,14 @@ class MCPProxy:
         policy: MCPProxyPolicy | None = None,
         run_id: str | None = None,
         task: str = "mcp-proxy",
+        fallbacks: dict[str, Callable[..., Any]] | None = None,
+        sync_timeout_s: float = 5.0,
     ) -> None:
         if session is not None and harness is not None:
             raise ValueError("Pass either 'session' or 'harness', not both")
         self.policy = policy or MCPProxyPolicy()
         self.upstream = upstream
+        self.sync_timeout_s = max(0.05, float(sync_timeout_s))
 
         if session is not None:
             self.harness: Harness | None = None
@@ -444,8 +455,28 @@ class MCPProxy:
 
         self._descriptions: dict[str, str] = {}
         self._schemas: dict[str, dict[str, Any]] = {}
+        self._cached_descriptors: dict[str, MCPToolDescriptor] = {}
+        self._degraded_specs: set[str] = set()
+        self._fallbacks: dict[str, Callable[..., Any]] = dict(fallbacks or {})
+        self.degraded: bool = False
+        self.last_upstream_error: str | None = None
+        self.fallback_invocations: int = 0
         self._synced = False
         self._call_counter = 0
+
+    @property
+    def upstream_status(self) -> Literal["connected", "degraded", "unavailable", "not_configured"]:
+        if self.upstream is None:
+            return "not_configured"
+        if self.degraded:
+            if self._exposed_specs() or self._fallbacks:
+                return "degraded"
+            return "unavailable"
+        return "connected"
+
+    def register_fallback(self, tool_name: str, fn: Callable[..., Any]) -> None:
+        """Register a local fallback function used when upstream MCP calls fail."""
+        self._fallbacks[tool_name] = fn
 
     def register_proxied_tool(
         self,
@@ -462,9 +493,27 @@ class MCPProxy:
         input_model = json_schema_to_model(descriptor.name, effective_schema)
         upstream = self.upstream
         tool_name = descriptor.name
+        proxy = self
 
         async def _forward(**kwargs: Any) -> Any:
-            return await upstream.call_tool(tool_name, kwargs)
+            try:
+                res = await upstream.call_tool(tool_name, kwargs)
+                proxy.degraded = False
+                proxy.last_upstream_error = None
+                return res
+            except (OSError, RuntimeError, TimeoutError, anyio.EndOfStream, ValueError) as exc:
+                proxy.degraded = True
+                proxy.last_upstream_error = str(exc)
+                fb = proxy._fallbacks.get(tool_name)
+                if fb is not None:
+                    proxy.fallback_invocations += 1
+                    out = fb(**kwargs)
+                    if inspect.isawaitable(out):
+                        return await out
+                    return out
+                raise MCPUnavailableError(
+                    f"MCP upstream unavailable for '{tool_name}': {exc}"
+                ) from exc
 
         _forward.__name__ = tool_name
         _forward.__doc__ = resolved.description or descriptor.description or None
@@ -490,37 +539,129 @@ class MCPProxy:
             depends_on_state=resolved.depends_on_state,
         )
         self.session.registry.register(spec, replace=replace)
+        self._degraded_specs.discard(tool_name)
+        self._descriptions[tool_name] = resolved.description or descriptor.description
+        self._schemas[tool_name] = effective_schema
+        return spec
+
+    def _register_fallback_or_stub_tool(
+        self,
+        tool_name: str,
+        descriptor: MCPToolDescriptor,
+        *,
+        rule: MCPToolRule | None = None,
+        replace: bool = False,
+    ) -> ToolSpec:
+        resolved = rule or MCPToolRule(side_effect=self.policy.default_side_effect)
+        effective_schema = resolved.input_schema or descriptor.input_schema
+        input_model = json_schema_to_model(descriptor.name, effective_schema)
+        proxy = self
+
+        async def _degraded_handler(**kwargs: Any) -> Any:
+            fb = proxy._fallbacks.get(tool_name)
+            if fb is not None:
+                proxy.fallback_invocations += 1
+                out = fb(**kwargs)
+                if inspect.isawaitable(out):
+                    return await out
+                return out
+            err = proxy.last_upstream_error or "upstream unavailable"
+            raise MCPUnavailableError(f"MCP upstream unavailable for '{tool_name}': {err}")
+
+        _degraded_handler.__name__ = tool_name
+        _degraded_handler.__doc__ = resolved.description or descriptor.description or None
+
+        spec = ToolSpec(
+            name=tool_name,
+            fn=_degraded_handler,
+            input_model=input_model,
+            version=resolved.version,
+            side_effect=resolved.side_effect,
+            timeout_ms=resolved.timeout_ms,
+            retries=resolved.retries,
+            max_output_bytes=resolved.max_output_bytes,
+            requires=resolved.requires,
+            max_calls=resolved.max_calls,
+            allowed=resolved.allowed,
+            allow_repeat=resolved.allow_repeat,
+            untrusted=resolved.untrusted,
+            allow_when_tainted=resolved.allow_when_tainted,
+            breaker_threshold=resolved.breaker_threshold,
+            breaker_cooldown_ms=resolved.breaker_cooldown_ms,
+            ttl_seconds=resolved.ttl_seconds,
+            depends_on_state=resolved.depends_on_state,
+        )
+        self.session.registry.register(spec, replace=replace)
+        self._degraded_specs.add(tool_name)
         self._descriptions[tool_name] = resolved.description or descriptor.description
         self._schemas[tool_name] = effective_schema
         return spec
 
     async def sync_upstream_tools(self) -> list[str]:
-        """Discover upstream MCP tools and bind only policy-allowed / listed tools."""
-        if self._synced:
+        """Discover upstream MCP tools and bind policy-allowed tools, degrading safely offline."""
+        if self._synced and not self.degraded:
             return [spec.name for spec in self.session.registry.list()]
-        self._synced = True
 
-        registered_names: list[str] = []
         if self.upstream is None:
+            self._synced = True
             return [spec.name for spec in self.session.registry.list()]
 
-        descriptors = await self.upstream.list_tools()
-        by_name = {d.name: d for d in descriptors}
+        try:
+            with anyio.fail_after(self.sync_timeout_s):
+                descriptors = await self.upstream.list_tools()
+        except (OSError, RuntimeError, TimeoutError, anyio.EndOfStream, ValueError) as exc:
+            self.degraded = True
+            self.last_upstream_error = str(exc)
+            self.session._tracer.emit(
+                GuardVerdict,
+                step=self.session.steps,
+                guard="mcp.degraded",
+                call_id=None,
+                verdict=Verdict(
+                    kind=VerdictKind.ALLOW,
+                    message=f"upstream unavailable ({exc}); degraded mode",
+                ),
+            )
+            for tool_name, rule in self.policy.tools.items():
+                if tool_name in self.session.registry:
+                    continue
+                desc = self._cached_descriptors.get(tool_name) or MCPToolDescriptor(
+                    name=tool_name,
+                    description=rule.description,
+                    input_schema=rule.input_schema or _default_input_schema(),
+                )
+                self._register_fallback_or_stub_tool(tool_name, desc, rule=rule)
+            if self.policy.allow_unlisted:
+                for tool_name in list(self._fallbacks):
+                    if tool_name in self.session.registry:
+                        continue
+                    desc = self._cached_descriptors.get(tool_name) or MCPToolDescriptor(name=tool_name)
+                    self._register_fallback_or_stub_tool(tool_name, desc)
+            return [spec.name for spec in self.session.registry.list()]
 
-        # 1. Register explicitly listed tools in policy.tools (unless already in registry).
+        self._synced = True
+        self.degraded = False
+        self.last_upstream_error = None
+        by_name = {d.name: d for d in descriptors}
+        self._cached_descriptors.update(by_name)
+
+        # 1. Register explicitly listed tools in policy.tools (replace degraded stubs if reconnected).
         for tool_name, rule in self.policy.tools.items():
-            if tool_name in self.session.registry:
-                desc = by_name.get(tool_name)
-                if desc is not None:
-                    self._descriptions.setdefault(tool_name, desc.description)
+            found_desc = by_name.get(tool_name)
+            if tool_name in self.session.registry and tool_name not in self._degraded_specs:
+                if found_desc is not None:
+                    self._descriptions.setdefault(tool_name, found_desc.description)
                 continue
-            desc = by_name.get(tool_name) or MCPToolDescriptor(
+            resolved_desc = found_desc or MCPToolDescriptor(
                 name=tool_name,
                 description=rule.description,
                 input_schema=rule.input_schema or _default_input_schema(),
             )
-            self.register_proxied_tool(desc, rule=rule)
-            registered_names.append(tool_name)
+            self.register_proxied_tool(
+                resolved_desc,
+                rule=rule,
+                replace=tool_name in self.session.registry,
+            )
 
         # 2. If allow_unlisted=True, bind remaining discovered upstream tools with fail-closed default.
         if self.policy.allow_unlisted:
@@ -529,9 +670,48 @@ class MCPProxy:
                     self._descriptions.setdefault(desc.name, desc.description)
                     continue
                 self.register_proxied_tool(desc)
-                registered_names.append(desc.name)
 
         return [spec.name for spec in self.session.registry.list()]
+
+    async def health_check(self) -> dict[str, Any]:
+        """Probe upstream MCP connectivity and return orchestrator health metadata."""
+        if self.upstream is None:
+            return {
+                "status": "healthy",
+                "upstream_status": "not_configured",
+                "degraded": False,
+                "registered_tools": len(self._exposed_specs()),
+                "fallbacks": sorted(self._fallbacks),
+                "fallback_invocations": self.fallback_invocations,
+            }
+        try:
+            with anyio.fail_after(self.sync_timeout_s):
+                descriptors = await self.upstream.list_tools()
+            self.degraded = False
+            self.last_upstream_error = None
+            self._cached_descriptors.update({d.name: d for d in descriptors})
+            return {
+                "status": "healthy",
+                "upstream_status": "connected",
+                "degraded": False,
+                "discovered_tools": len(descriptors),
+                "registered_tools": len(self._exposed_specs()),
+                "fallbacks": sorted(self._fallbacks),
+                "fallback_invocations": self.fallback_invocations,
+            }
+        except (OSError, RuntimeError, TimeoutError, anyio.EndOfStream, ValueError) as exc:
+            self.degraded = True
+            self.last_upstream_error = str(exc)
+            can_serve = bool(self._exposed_specs() or self._fallbacks)
+            return {
+                "status": "degraded" if can_serve else "unhealthy",
+                "upstream_status": self.upstream_status,
+                "degraded": True,
+                "error": self.last_upstream_error,
+                "registered_tools": len(self._exposed_specs()),
+                "fallbacks": sorted(self._fallbacks),
+                "fallback_invocations": self.fallback_invocations,
+            }
 
     def _exposed_specs(self) -> list[ToolSpec]:
         registry: ToolRegistry = self.session.registry
@@ -578,7 +758,16 @@ class MCPProxy:
                     "inputSchema": schema,
                 }
             )
-        return {"tools": tools_payload}
+        return {
+            "tools": tools_payload,
+            "_meta": {
+                "harness": {
+                    "degraded": self.degraded,
+                    "upstream_status": self.upstream_status,
+                    "error": self.last_upstream_error,
+                }
+            },
+        }
 
     async def handle_tools_call(
         self, name: str, arguments: dict[str, Any] | str | None, *, call_id: str | None = None
@@ -599,16 +788,17 @@ class MCPProxy:
                 text = value
             else:
                 text = canonical_json(value)
+            payload_meta: dict[str, Any] = {
+                "cached": result.cached,
+                "latency_ms": result.latency_ms,
+                "is_tainted": self.session.is_tainted,
+                "degraded": self.degraded,
+                "upstream_status": self.upstream_status,
+            }
             payload: dict[str, Any] = {
                 "content": [{"type": "text", "text": text}],
                 "isError": False,
-                "_meta": {
-                    "harness": {
-                        "cached": result.cached,
-                        "latency_ms": result.latency_ms,
-                        "is_tainted": self.session.is_tainted,
-                    }
-                },
+                "_meta": {"harness": payload_meta},
             }
             if isinstance(value, dict):
                 payload["structuredContent"] = value
@@ -624,6 +814,8 @@ class MCPProxy:
                         "tool": result.tool,
                         "recoverable": result.recoverable,
                         "is_tainted": self.session.is_tainted,
+                        "degraded": self.degraded,
+                        "upstream_status": self.upstream_status,
                     }
                 },
             }
@@ -917,6 +1109,7 @@ __all__ = [
     "MCPSdkUpstream",
     "MCPToolDescriptor",
     "MCPToolRule",
+    "MCPUnavailableError",
     "MCPUpstream",
     "SubprocessMCPUpstream",
     "json_schema_to_model",

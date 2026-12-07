@@ -11,10 +11,20 @@ from harness.trace.events import (
     event_adapter,
 )
 from harness.trace.replay import ReplayResult, ReplayStep, TraceReplayEngine
-from harness.trace.writer import JsonlSink, MemorySink, Tracer, TraceSink, read_trace
+from harness.trace.writer import (
+    AsyncJsonlSink,
+    JsonlSink,
+    MemorySink,
+    TraceDeadLetterQueue,
+    Tracer,
+    TraceSink,
+    read_trace,
+    read_trace_async,
+)
 
 __all__ = [
     "AgentSpawned",
+    "AsyncJsonlSink",
     "Event",
     "GuardVerdict",
     "JsonlSink",
@@ -27,9 +37,11 @@ __all__ = [
     "RunStarted",
     "ToolFinished",
     "ToolStarted",
+    "TraceDeadLetterQueue",
     "TraceReplayEngine",
     "TraceSink",
     "Tracer",
     "event_adapter",
     "read_trace",
+    "read_trace_async",
 ]

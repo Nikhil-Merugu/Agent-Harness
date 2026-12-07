@@ -10,6 +10,7 @@ import typer
 from evals.cache_bench import render_cache_benchmark, run_cache_benchmark
 from evals.gate import check_gate, write_baseline
 from evals.live import LiveSuiteReport, run_live_suite
+from evals.load_bench import render_load_benchmark, run_load_benchmark
 from evals.metrics import SuiteReport
 from evals.runner import run_suite
 from rich.console import Console
@@ -22,7 +23,7 @@ from harness.adapters.mcp_proxy import (
     load_mcp_policy,
 )
 from harness.plugins.data import build_fs_mcp_server, build_sql_mcp_server
-from harness.studio import serve_studio
+from harness.studio import serve_frontend, serve_studio
 from harness.trace.replay import ReplayResult, TraceReplayEngine
 from harness.trace.writer import read_trace
 
@@ -419,6 +420,42 @@ def bench_cache_command(
         render_cache_benchmark(stats, console=console)
 
 
+@app.command("bench-load")
+def bench_load_command(
+    sessions: Annotated[
+        int,
+        typer.Option("--sessions", min=1, help="Concurrent async sessions to run."),
+    ] = 24,
+    cache_ops: Annotated[
+        int,
+        typer.Option("--cache-ops", min=1, help="Write/read cycles per cache contention worker."),
+    ] = 30,
+    mem0_corpus: Annotated[
+        int,
+        typer.Option("--mem0-corpus", min=10, help="Memory vector corpus size for scale search."),
+    ] = 2500,
+    queries: Annotated[
+        int,
+        typer.Option("--queries", min=1, help="Number of Mem0 similarity queries."),
+    ] = 50,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit JSON metrics only."),
+    ] = False,
+) -> None:
+    """Run multi-session concurrency, SQLite write contention, & Mem0 search scale benchmarks."""
+    stats = run_load_benchmark(
+        sessions=sessions,
+        cache_ops_per_worker=cache_ops,
+        mem0_corpus=mem0_corpus,
+        mem0_queries=queries,
+    )
+    if json_output:
+        typer.echo(json.dumps([s.to_dict() for s in stats], indent=2))
+    else:
+        render_load_benchmark(stats, console=console)
+
+
 @app.command("mcp-sql")
 def mcp_sql_command(
     db: Annotated[str, typer.Option("--db", help="Path to SQLite or DuckDB database.")] = ":memory:",
@@ -475,12 +512,16 @@ def ui_command(
     workspace: str = typer.Option(
         ".", "--workspace", help="Workspace directory for skills, agents, and traces."
     ),
+    api_only: bool = typer.Option(
+        False, "--api-only", help="Serve backend API routes only without static frontend files."
+    ),
 ) -> None:
     """Launch the local-first Harness Studio Control Plane and Web UI."""
 
     def _on_ready(bound_host: str, bound_port: int) -> None:
+        mode_lbl = "Backend API" if api_only else "Harness Studio"
         console.print(
-            f"[bold green]Harness Studio[/bold green] listening on "
+            f"[bold green]{mode_lbl}[/bold green] listening on "
             f"http://{bound_host}:{bound_port}"
         )
 
@@ -488,8 +529,57 @@ def ui_command(
         host=host,
         port=port,
         workspace_dir=Path(workspace).resolve(),
+        serve_frontend=not api_only,
         on_ready=_on_ready,
     )
+
+
+@app.command("backend")
+def backend_command(
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind host for the API-only backend."),
+    port: int = typer.Option(8080, "--port", help="Bind port for the API-only backend."),
+    workspace: str = typer.Option(
+        ".", "--workspace", help="Workspace directory for skills, agents, and traces."
+    ),
+    cors_origin: str = typer.Option(
+        "*", "--cors-origin", help="Allowed CORS origin (e.g. http://127.0.0.1:3000 or '*')."
+    ),
+) -> None:
+    """Launch ONLY the Harness Studio REST/SSE backend API (`--api-only` + CORS)."""
+
+    def _on_ready(bound_host: str, bound_port: int) -> None:
+        console.print(
+            f"[bold green]Harness Backend API[/bold green] listening on "
+            f"http://{bound_host}:{bound_port} (CORS: {cors_origin})"
+        )
+
+    serve_studio(
+        host=host,
+        port=port,
+        workspace_dir=Path(workspace).resolve(),
+        serve_frontend=False,
+        cors_origins=(cors_origin,),
+        on_ready=_on_ready,
+    )
+
+
+@app.command("frontend")
+def frontend_command(
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind host for the standalone frontend."),
+    port: int = typer.Option(3000, "--port", help="Bind port for the standalone frontend."),
+    api_url: str = typer.Option(
+        "http://127.0.0.1:8080", "--api-url", help="Target Harness Backend API base URL."
+    ),
+) -> None:
+    """Launch ONLY the standalone `frontend/` web UI pointed at a running backend API."""
+
+    def _on_ready(bound_host: str, bound_port: int) -> None:
+        console.print(
+            f"[bold cyan]Harness Frontend[/bold cyan] listening on "
+            f"http://{bound_host}:{bound_port} -> backend {api_url}"
+        )
+
+    serve_frontend(host=host, port=port, api_base_url=api_url, on_ready=_on_ready)
 
 
 if __name__ == "__main__":

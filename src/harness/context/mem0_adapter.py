@@ -322,12 +322,14 @@ class LocalMem0Adapter:
 
         if session is not None:
             self.bind_session(session)
+            serialized_items = [r.model_dump(mode="json") for r in records]
+            session.attach_mem0_context(serialized_items)
             session._tracer.emit(
                 MemoryRetrieved,
                 step=session.steps,
                 query=query,
                 memory_types=[t.value for t in allowed_types],
-                items=[r.model_dump(mode="json") for r in records],
+                items=serialized_items,
             )
         return records
 

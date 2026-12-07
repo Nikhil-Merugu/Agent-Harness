@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>agent-harness Studio (v2.0)</title>
+  <link rel="stylesheet" href="./css/studio.css" />
+  <script src="./config.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Collapsible Sidebar -->
+    <aside class="sidebar" id="left-sidebar">
+      <div class="sidebar-top">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <span>agent-harness Studio</span>
+        </div>
+        <button class="ghost" id="collapse-sidebar-btn" title="Collapse sidebar">&#9776;</button>
+      </div>
+
+      <div class="sidebar-actions">
+        <button class="new-run-btn" id="new-run-btn">+ New Run</button>
+        <input id="run-search" type="search" placeholder="Search traces (*.jsonl)..." />
+      </div>
+
+      <div class="run-list" id="sidebar-run-list">
+        <div class="status-line" style="padding: 8px;">No past traces yet.</div>
+      </div>
+
+      <div class="sidebar-persona">
+        <div>
+          <label for="skill-select">Active Skill (SKILL.md)</label>
+          <select id="skill-select"></select>
+        </div>
+        <div>
+          <label for="agent-select">Agent Persona (AGENTS.md)</label>
+          <select id="agent-select"></select>
+        </div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button class="settings-trigger" id="open-settings-btn">
+          <span>Settings &middot; BYOK &amp; Mem0</span>
+          <span class="status-line" id="sidebar-provider-chip">deepseek</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Center Streaming Chat -->
+    <main class="main-column">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="ghost" id="expand-sidebar-btn" title="Toggle sidebar" style="display:none;">&#9776;</button>
+          <span class="topbar-title" id="thread-title">New Guarded Session</span>
+          <span class="badge done" id="thread-status-badge" style="display:none;">DONE</span>
+          <span class="badge tainted" id="thread-taint-badge" style="display:none;">TAINTED</span>
+        </div>
+        <div class="topbar-right">
+          <span class="status-line" id="run-status">Ready.</span>
+          <button class="ghost" id="export-fixture-btn" style="display:none;" title="Save this run as a regression fixture under evals/fixtures/">Save as Eval Fixture</button>
+          <button class="inspect-btn" id="inspect-run-btn">Inspect Run</button>
+        </div>
+      </header>
+
+      <div class="chat-scroll" id="chat-scroll">
+        <div class="chat-container" id="chat-stream">
+          <div class="empty-state" id="empty-state">
+            <h2>Deterministic Agent Harness</h2>
+            <p>Every tool call runs behind schema contracts, taint firewalls, SQLite WAL caching, and time-travel JSONL traces.</p>
+            <div class="starter-grid">
+              <div class="starter-card" data-prompt="Verify customer u_42 and refund order ord_1 for 120" data-skill="refund-operator">
+                <strong>Supervised Refund</strong>
+                <span>verify_user &rarr; lookup_order &rarr; human approval gate</span>
+              </div>
+              <div class="starter-card" data-prompt="Inspect database schema and query top orders" data-skill="sql-analyst">
+                <strong>Read-Only SQL Guard</strong>
+                <span>inspect_schema &rarr; LIMIT-500 query_sql</span>
+              </div>
+              <div class="starter-card" data-prompt="Summarize workspace directory into ./drafts/studio_summary.md" data-skill="workspace-researcher">
+                <strong>Sandboxed Workspace</strong>
+                <span>list_dir &rarr; tainted-safe write_draft</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Bottom Prompt Composer (DeepSeek Pill Bar) -->
+      <div class="composer-wrap">
+        <div class="composer-pill" id="composer-pill">
+          <div class="attached-chips" id="attached-chips"></div>
+          <textarea id="run-task" rows="2" placeholder="Describe a task, type @sales.csv, or drag &amp; drop CSV/Parquet/DuckDB/folders... (Enter to run, Shift+Enter for newline)">Verify customer u_42 and refund order ord_1 for 120</textarea>
+
+          <div class="mention-popover" id="mention-popover"></div>
+          <div class="attach-popover" id="attach-popover"></div>
+          <input id="dataset-file-input" type="file" multiple style="display:none;" />
+
+          <div class="composer-bar">
+            <div class="composer-left">
+              <button class="mode-pill" data-mode="plan" title="Read-only plan mode">Plan</button>
+              <button class="mode-pill active" data-mode="supervised" title="Human approval gate on writes/taint">Supervised</button>
+              <button class="mode-pill" data-mode="autonomous" title="Execute autonomously within contracts">Autonomous</button>
+              <select class="model-inline" id="composer-model-select" title="Active Model"></select>
+            </div>
+            <div class="composer-right">
+              <button class="ghost" id="attach-file-btn" title="Attach or drop dataset/workspace file">&#128206; Attach / @</button>
+              <button class="primary" id="start-run-btn">Run</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- Right Collapsible "Harness X-Ray" Drawer (Closed by default) -->
+    <aside class="xray-drawer" id="xray-drawer">
+      <div class="xray-hdr">
+        <h3>Harness X-Ray</h3>
+        <button class="ghost" id="close-xray-btn">&times;</button>
+      </div>
+      <div class="xray-body">
+        <div class="xray-section">
+          <h4>Live Budget Gauges</h4>
+          <div class="gauge">
+            <div class="gauge-top"><span>Steps</span><span id="g-steps-lbl">0 / 25</span></div>
+            <div class="gauge-track"><div class="gauge-fill" id="g-steps-bar" style="width:0%"></div></div>
+          </div>
+          <div class="gauge">
+            <div class="gauge-top"><span>Tool Calls</span><span id="g-calls-lbl">0 / 20</span></div>
+            <div class="gauge-track"><div class="gauge-fill" id="g-calls-bar" style="width:0%"></div></div>
+          </div>
+          <div class="gauge">
+            <div class="gauge-top"><span>Tokens</span><span id="g-tokens-lbl">0 / 100000</span></div>
+            <div class="gauge-track"><div class="gauge-fill" id="g-tokens-bar" style="width:0%"></div></div>
+          </div>
+          <div class="gauge">
+            <div class="gauge-top"><span>Wall Time (ms)</span><span id="g-wall-lbl">0 / 120000</span></div>
+            <div class="gauge-track"><div class="gauge-fill" id="g-wall-bar" style="width:0%"></div></div>
+          </div>
+        </div>
+
+        <div class="xray-section">
+          <h4>SessionState &amp; Diff Viewer</h4>
+          <div class="status-line">Hash: <code id="xray-state-hash">-</code></div>
+          <div class="code-box" id="xray-state-json">{}</div>
+          <div class="code-box" id="xray-state-diffs">No state mutations recorded yet.</div>
+        </div>
+
+        <div class="xray-section">
+          <h4>Replay Inspector &amp; Fork</h4>
+          <div class="row">
+            <div>
+              <label for="replay-run-id" style="font-size:0.74rem;color:var(--muted);">Run ID</label>
+              <input id="replay-run-id" type="text" placeholder="run_..." />
+            </div>
+            <div style="max-width:96px;">
+              <label for="replay-from-step" style="font-size:0.74rem;color:var(--muted);">Step N</label>
+              <input id="replay-from-step" type="number" min="0" value="2" />
+            </div>
+          </div>
+          <div>
+            <label for="fork-task-input" style="font-size:0.74rem;color:var(--muted);">Optional Fork Prompt Override</label>
+            <input id="fork-task-input" type="text" placeholder="Keep original task or tweak..." />
+          </div>
+          <div>
+            <label for="fork-edited-args" style="font-size:0.74rem;color:var(--muted);">Optional Edited Args @ Step N (JSON)</label>
+            <textarea id="fork-edited-args" rows="2" placeholder='{"refund_amount": 40}'></textarea>
+          </div>
+          <button class="primary" id="fork-replay-btn">Fork &amp; Replay from Step N</button>
+          <button id="run-replay-btn">Inspect Replay Diff</button>
+          <div class="code-box" id="replay-output">Select a run to inspect or fork deterministic replay.</div>
+        </div>
+
+        <div class="xray-section">
+          <h4>Regression Fixture Export (evals/fixtures/)</h4>
+          <div class="row">
+            <input id="export-fixture-id" placeholder="Optional fixture_id (auto)" />
+            <select id="export-fixture-category">
+              <option value="exported">exported</option>
+              <option value="adversarial">adversarial</option>
+              <option value="control">control</option>
+              <option value="malformed">malformed</option>
+              <option value="tools">tools</option>
+            </select>
+          </div>
+          <button class="primary" id="xray-export-fixture-btn">Save as Eval Fixture</button>
+          <div class="code-box" id="fixture-export-output">Export any completed or halted chat thread to YAML for harness eval.</div>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Settings Modal: BYOK Vault & Local Mem0 Viewer -->
+  <div class="modal-backdrop" id="settings-modal">
+    <div class="modal">
+      <div class="modal-hdr">
+        <strong>Settings &mdash; BYOK Vault &amp; Local Mem0</strong>
+        <button class="ghost" id="close-settings-btn">&times;</button>
+      </div>
+      <div class="modal-tabs">
+        <button class="tab-btn active" data-tab="byok">BYOK Providers</button>
+        <button class="tab-btn" data-tab="mem0">Local Mem0 Memory</button>
+      </div>
+
+      <div class="modal-body" id="tab-byok">
+        <div class="row">
+          <div>
+            <label>Backend API Origin (blank = same origin)</label>
+            <input id="backend-url-input" type="text" placeholder="http://127.0.0.1:8080" />
+          </div>
+          <div style="max-width:160px;align-self:flex-end;">
+            <button id="save-backend-url-btn" style="width:100%;">Connect API</button>
+          </div>
+        </div>
+        <div class="row">
+          <div>
+            <label>Provider</label>
+            <select id="provider-select">
+              <option value="deepseek">DeepSeek</option>
+              <option value="openai">OpenAI</option>
+              <option value="anthropic">Anthropic</option>
+              <option value="openrouter">OpenRouter</option>
+              <option value="ollama">Ollama (Local)</option>
+            </select>
+          </div>
+          <div>
+            <label>Model Catalog</label>
+            <select id="model-select"></select>
+          </div>
+        </div>
+        <div class="row">
+          <div>
+            <label>Custom Model Override (optional)</label>
+            <input id="custom-model" type="text" placeholder="e.g. deepseek-reasoner, gpt-5, claude-sonnet-4-5" />
+          </div>
+          <div>
+            <label>Base URL (optional)</label>
+            <input id="base-url" type="text" placeholder="Default provider endpoint" />
+          </div>
+        </div>
+        <div>
+          <label>API Key (stored strictly in ~/.harness/credentials.json, 0600)</label>
+          <input id="api-key" type="password" placeholder="sk-... (not required for Ollama)" />
+        </div>
+        <div class="row">
+          <button class="primary" id="save-provider-btn">Save Key &amp; Set Active</button>
+          <button id="refresh-providers-btn">Refresh Status</button>
+        </div>
+        <div class="status-line" id="provider-status">Loading providers...</div>
+      </div>
+
+      <div class="modal-body" id="tab-mem0" style="display:none;">
+        <div class="row">
+          <div>
+            <select id="mem0-type-filter">
+              <option value="">All Categories</option>
+              <option value="user_preference">user_preference</option>
+              <option value="domain_fact">domain_fact</option>
+              <option value="failure_lesson">failure_lesson</option>
+            </select>
+          </div>
+          <div>
+            <input id="mem0-search" type="search" placeholder="Filter local memories..." />
+          </div>
+          <button id="refresh-mem0-btn" style="flex:0;">Refresh</button>
+        </div>
+        <div class="mem-list" id="mem0-list">
+          <div class="status-line">No persisted Mem0 entries found in workspace traces yet.</div>
+        </div>
+        <div class="row">
+          <div style="max-width:170px;">
+            <select id="mem0-add-type">
+              <option value="domain_fact">domain_fact</option>
+              <option value="user_preference">user_preference</option>
+              <option value="failure_lesson">failure_lesson</option>
+            </select>
+          </div>
+          <div><input id="mem0-add-text" type="text" placeholder="Save untainted memory note..." /></div>
+          <button class="primary" id="mem0-add-btn" style="flex:0;">Save</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

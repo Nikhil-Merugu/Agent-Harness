@@ -251,12 +251,14 @@ class SubAgentSpawner:
         budget_fraction: float = 0.4,
         max_depth: int = 3,
         trace_dir: str | Path | None = None,
+        escalate_budget_exceeded: bool = False,
     ) -> None:
         self.skill_registry = skill_registry
         self.runner = runner
         self.budget_fraction = budget_fraction
         self.max_depth = max_depth
         self.trace_dir = Path(trace_dir) if trace_dir is not None else None
+        self.escalate_budget_exceeded = escalate_budget_exceeded
 
     async def spawn(
         self,
@@ -280,6 +282,7 @@ class SubAgentSpawner:
         child_budgets = carve_child_budgets(
             parent, fraction=self.budget_fraction, skill=skill
         )
+        parent.reserve_child_budgets(child_budgets)
 
         # Pick child sink: file trace in `trace_dir` when set, else in-memory sink
         child_run_id = f"{parent.run_id}_sub_{parent.steps}_{parent.spawn_depth + 1}"
@@ -303,6 +306,7 @@ class SubAgentSpawner:
             monotonic=parent.monotonic,
             tainted=parent.is_tainted,
             taint_sources=parent.taint_sources,
+            metrics=parent._metrics,
             parent_run_id=parent.run_id,
             spawn_depth=parent.spawn_depth + 1,
             skill=skill,
@@ -320,6 +324,7 @@ class SubAgentSpawner:
         )
 
         child_output: Any = None
+        breach_reason: ReasonCode | None = None
         with child_session:
             if goal_check is not None:
                 child_session.set_goal_check(goal_check.bind(child_session))
@@ -334,13 +339,36 @@ class SubAgentSpawner:
                     else:
                         child_output = {"halted": fin_res.reason.value}
             finally:
-                parent.consume_child_usage(
+                breach_reason = parent.consume_child_usage(
                     steps=child_session.steps,
                     tool_calls=child_session.tool_calls,
                     tokens=child_session.total_tokens,
+                    reserved=child_budgets,
                     child_tainted=child_session.is_tainted,
                     child_label=f"subagent:{role}",
                 )
+
+        escalated = False
+        if breach_reason is not None:
+            escalated = True
+            parent.escalate_budget_halt(
+                breach_reason,
+                f"Sub-agent '{role}' caused parent budget exhaustion ({breach_reason.value})",
+            )
+        elif (
+            self.escalate_budget_exceeded
+            and child_session.status is RunStatus.BUDGET_EXCEEDED
+        ):
+            escalated = True
+            child_reason = (
+                child_session.last_halt.reason
+                if child_session.last_halt is not None
+                else ReasonCode.BUDGET_STEPS
+            )
+            parent.escalate_budget_halt(
+                child_reason,
+                f"Cascading BUDGET_EXCEEDED from sub-agent '{role}' ({child_reason.value})",
+            )
 
         return {
             "child_run_id": child_session.run_id,
@@ -352,6 +380,8 @@ class SubAgentSpawner:
             "steps_used": child_session.steps,
             "tool_calls_used": child_session.tool_calls,
             "tokens_used": child_session.total_tokens,
+            "parent_remaining_steps": parent.remaining_steps,
+            "budget_escalated": escalated,
             "output": child_output,
         }
 

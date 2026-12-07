@@ -32,7 +32,10 @@
   - `harness mcp-sql`: Read-only SQL / DuckDB server rejecting `DROP`, `DELETE`, `UPDATE`, `INSERT`, `ALTER`, `ATTACH`, and stacked `;` injections (`PRECONDITION_FAILED`), auto-appending `LIMIT 500`, and capping output size (`OUTPUT_TOO_LARGE`).
   - `harness mcp-fs`: Sandboxed workspace server (`read_file`, `list_dir`, `search_text`, `write_draft`) blocking `../`, symlink escapes, and null bytes (`PRECONDITION_FAILED`) while confining tainted writes strictly to `./drafts/`.
 - **Declarative `SKILL.md` Bundles & Bounded Sub-Agents (`src/harness/skills/`, `src/harness/agents/`):** Parses `SKILL.md` frontmatter to dynamically mask `ToolRegistry` per session. Exposes `spawn_agent` to carve `<= 40%` of remaining parent budgets, deduct actual child usage, enforce `max_depth`, propagate `is_tainted` downward, link `parent_run_id`, and run pre-`DONE` `GoalCheckVerifier` checks.
-- **FastAPI Control Plane & `harness ui` Studio (`src/harness/studio/`):** 4-panel web studio (`Provider & BYOK Vault`, `Mode & Skill/Agent Picker`, `Live SSE Guard Timeline`, `One-Click Replay Inspector`) with kernel-enforced `PLAN`, `SUPERVISED` (`HALTED_NEEDS_HUMAN` Approve / Edit Args / Deny), and `AUTONOMOUS` modes plus SSE disconnect/reconnect resilience.
+- **Separated Studio Control Plane & DeepSeek-Style Chat UI (`src/harness/studio/`, `frontend/`):** Dark DeepSeek-inspired UI (`harness ui`, or separated `harness backend` + `harness frontend`) featuring:
+  - **Left Sidebar:** `+ New Run`, searchable `.harness/traces/*.jsonl` history (`DONE`, `HALTED_NEEDS_HUMAN`, `BUDGET_EXCEEDED`), active `SKILL.md` / Agent persona picker, and BYOK Vault + local Mem0 viewer modal.
+  - **Central Timeline & Pill Composer:** Live multiplexed SSE (`reasoning_delta`, `token_delta`, `harness_event`) rendering collapsible `<think>` blocks, inline deterministic tool/guard pills (`PURE`, `READ [TAINTED]`, `WRITE`, `OK`, `CACHE HIT`, `REPAIR`, `BLOCKED`), inline `SUPERVISED` human-approval editor (`Approve` / `Edit & Run` / `Deny`), mode toggles (`Plan` / `Supervised` / `Autonomous`), model selector, multi-turn thread continuation (`Session.continue_turn`), and drag-and-drop / `@` dataset mounting (`.csv`, `.parquet`, `.duckdb`, code folders -> `mcp-sql`/`mcp-fs` schema injection).
+  - **Collapsible "Harness X-Ray" Drawer & One-Click Fixture Export:** Live budget gauges, `SessionState` JSON diff viewer, Fork & Replay from Step $N$, and one-click **"Save as Eval Fixture"** exporting completed or halted threads directly to `evals/fixtures/` YAML for `harness eval`.
 - **84-Case Adversarial Eval Suite & Release Gates (`evals/`, `tests/ci/`):** Combines 56 v1 chaos cases and 28 v2.0 adversarial cases (`harness eval` passing `100.0%` vs `10.7%` unwrapped), a 20-concurrent-session SQLite WAL stress test, and an offline clean-venv wheel install smoke test.
 
 ---
@@ -129,18 +132,21 @@ cd Agent-Harness
 pip install -e ".[dev]"
 
 harness eval evals/suite.yaml --min-pass-rate 0.95 --baseline evals/baseline.json
+harness bench-load --sessions 24 --cache-ops 30 --mem0-corpus 2500
 ```
 
 Optional extras:
 
 ```bash
-pip install "agent-harness[redis]"      # Distributed Redis tool cache
-pip install "agent-harness[mcp]"        # Official MCP SDK client bridge
-pip install "agent-harness[mcp-data]"   # Guarded SQL/DuckDB & Sandboxed FS MCP servers
-pip install "agent-harness[mem0]"       # Local Mem0 + embedded Qdrant persistent memory
-pip install "agent-harness[studio]"     # FastAPI + Uvicorn control plane (`harness ui`)
-pip install "agent-harness[eval-live]"  # OpenAI / Anthropic cassette recorder
-pip install "agent-harness[all]"        # Everything above
+pip install "agent-harness[redis]"          # Distributed Redis tool cache & rate limits
+pip install "agent-harness[mcp]"            # Official MCP SDK client bridge
+pip install "agent-harness[mcp-data]"       # Guarded SQL/DuckDB & Sandboxed FS MCP servers
+pip install "agent-harness[mem0]"           # Local Mem0 + embedded Qdrant persistent memory
+pip install "agent-harness[studio]"         # FastAPI + Uvicorn control plane (`harness ui`)
+pip install "agent-harness[observability]"  # OpenTelemetry tracing (FastAPI, Redis, OTLP)
+pip install "agent-harness[deploy]"         # pydantic-settings, SQLAlchemy asyncpg, Redis, Qdrant
+pip install "agent-harness[eval-live]"      # OpenAI / Anthropic cassette recorder
+pip install "agent-harness[all]"            # Everything above
 ```
 
 ### Guard Existing Python Tools (`@harness.tool` + `Session.execute`)
@@ -182,7 +188,22 @@ Run the live example demos:
 ```bash
 python examples/refund_demo.py
 python examples/mcp_demo.py
+python examples/scaled_deployment.py
 ```
+
+### Portable Configuration (`Settings`) & Scaling Path
+
+```python
+from harness import Harness, Settings
+
+# Loads HARNESS_* env vars & optional .env (e.g., HARNESS_CACHE_URL, HARNESS_MAX_SESSIONS)
+settings = Settings()
+harness = Harness(settings=settings)
+```
+
+- **Single-Server (<10K DAU):** SQLite WAL (`PRAGMA busy_timeout=5000`, `cache_size=-64000`, `BEGIN IMMEDIATE` serialization) + local Mem0 + continuous WAL backups via [`examples/deploy/litestream.yml`](examples/deploy/litestream.yml).
+- **Scaled Deployment:** Async PostgreSQL pooling (`sqlalchemy[asyncio]` + `asyncpg` with `pool_pre_ping=True`), Redis Cluster, remote Qdrant, Kubernetes Deployment/HPA ([`examples/deploy/k8s-harness-studio.yaml`](examples/deploy/k8s-harness-studio.yaml)), and SQLite-to-PostgreSQL migration in [`examples/scaled_deployment.py`](examples/scaled_deployment.py).
+- **Production Resilience:** `TraceDeadLetterQueue` preserves failed JSONL trace writes for replay, `MCPProxy` degrades gracefully to local fallbacks when upstream servers go offline, and `GET /health` ([`src/harness/studio/health.py`](src/harness/studio/health.py)) concurrently probes `cache`, `mem0`, `mcp_proxy`, and `trace_dlq`.
 
 ### Protocol-Boundary Enforcement (`harness mcp-proxy`), MCP Data Servers & Replay
 
@@ -191,40 +212,38 @@ python examples/mcp_demo.py
 harness mcp-proxy --policy policy.yaml -- python my_mcp_server.py
 
 # Launch guarded Read-Only SQL/DuckDB or Sandboxed Workspace FS MCP servers
-harness mcp-sql --db analytics.duckdb --transport stdio
-harness mcp-fs --root ./workspace --transport stdio
+harness mcp-sql --db analytics.duckdb --engine duckdb --transport stdio
+harness mcp-fs --workspace ./workspace --transport stdio
 
 # Reconstruct state at step N via recorded state_diff without re-executing earlier tools
 harness replay <run_id> --from-step 6 --trace-dir .harness/traces
 ```
 
-### Terminal + Studio UI Demo (`harness ui` & BYOK Security Model)
+### Terminal + Separated Studio UI (`harness backend` / `harness frontend` / `harness ui`)
 
 ```text
-# 1. Start the local Control Plane & 4-panel Studio UI
+# Option A: Unified Studio (Backend API + DeepSeek-style UI on one port)
 $ harness ui --host 127.0.0.1 --port 8080 --workspace .
 Harness Studio listening on http://127.0.0.1:8080
 
-# 2. In Panel 1 (Provider & BYOK Vault):
-#    - Select DeepSeek / OpenAI / Anthropic / OpenRouter / Ollama
-#    - Enter your API key (saved strictly to ~/.harness/credentials.json with chmod 0600;
-#      never written to SessionState or JSONL traces)
-#    - Pick a model (e.g., deepseek-reasoner, gpt-5, claude-sonnet-4-5, or qwen3:8b)
+# Option B: Separated Backend API + Standalone Frontend Servers
+$ harness backend --host 127.0.0.1 --port 8080 --workspace . --cors-origin http://127.0.0.1:3000
+Harness Backend API listening on http://127.0.0.1:8080 (CORS: http://127.0.0.1:3000)
 
-# 3. In Panel 2 (Mode & Skill/Agent Picker):
-#    - Create/select a SKILL.md bundle (e.g., refund-ops) and Execution Mode:
-#      * plan       -> rejects all WRITE calls with TOOL_NOT_ALLOWED
-#      * supervised -> pauses on WRITE/tainted calls into HALTED_NEEDS_HUMAN
-#      * autonomous -> runs end-to-end inside Budgets & taint rules
+$ harness frontend --host 127.0.0.1 --port 3000 --api-url http://127.0.0.1:8080
+Harness Frontend listening on http://127.0.0.1:3000 -> backend http://127.0.0.1:8080
 
-# 4. In Panel 3 (Live Guard & Trace Timeline - SSE):
-#    - Step 1 (verify_user)  -> OK
-#    - Step 2 (lookup_order) -> OK
-#    - Step 3 (refund)       -> HALTED_NEEDS_HUMAN (Approve / Edit Args / Deny card)
-#    - Edit refund_amount -> $42.00 and click "Edit & Approve" -> DONE
-
-# 5. In Panel 4 (One-Click Replay Inspector):
-#    - Inspect step-by-step state_diff from step 2 via GET /api/runs/<run_id>/replay?from_step=2
+# DeepSeek-Style Workflow inside Studio:
+# 1. Left Sidebar (Sessions, Skills & BYOK):
+#    - Search past .harness/traces/*.jsonl runs, pick a SKILL.md bundle or sub-agent,
+#      and configure DeepSeek/OpenAI/Anthropic/OpenRouter/Ollama keys in ~/.harness/credentials.json (0600).
+# 2. Central Stream & Composer:
+#    - Toggle Mode (plan | supervised | autonomous), drop .csv/.parquet/.duckdb or @mention files
+#      to mount into mcp-sql/mcp-fs, stream live <think> reasoning + inline guard pills,
+#      approve/edit/deny HALTED_NEEDS_HUMAN gates inline, and send multi-turn follow-ups.
+# 3. Right "Harness X-Ray" Drawer:
+#    - View live budget gauges & SessionState JSON diffs, Fork & Replay from Step N,
+#      or click "Save as Eval Fixture" to export the thread to evals/fixtures/ for `harness eval`.
 ```
 
 ---

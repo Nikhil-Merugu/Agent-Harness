@@ -350,7 +350,7 @@ def test_studio_server_http_sse_supervised_exit_gate(tmp_path: Path) -> None:
                 )
                 assert st_sse == 200
                 assert "text/event-stream" in headers_sse["content-type"]
-                assert "event: trace" in body_sse
+                assert "event: harness_event" in body_sse
                 assert '"type":"run_finished"' in body_sse
 
                 # 7. Replay from step 2

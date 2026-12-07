@@ -246,12 +246,13 @@ class Halt(Frozen):
 
 
 class Checkpoint(Frozen):
-    """Strict, versioned snapshot for pausing and resuming a session."""
+    """Strict, versioned snapshot for pausing, resuming, and multi-turn continuation."""
 
     checkpoint_version: Literal[1] = 1
     run_id: Identifier
     status: RunStatus
-    reason: ReasonCode
+    reason: ReasonCode | None = None
+    turn: NonNegativeInt = 1
     step: NonNegativeInt
     tool_calls: NonNegativeInt
     total_tokens: NonNegativeInt
@@ -267,7 +268,14 @@ class Checkpoint(Frozen):
     elapsed_ms: NonNegativeFloat = 0.0
     mode: ExecutionMode = ExecutionMode.AUTONOMOUS
     pending_call: dict[str, Any] | None = None
+    mem0_context: list[dict[str, Any]] = Field(default_factory=list)
     state: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("mem0_context")
+    @classmethod
+    def _validate_mem0_json(cls, value: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        normalized: list[dict[str, Any]] = json.loads(canonical_json(value))
+        return normalized
 
     @field_validator("state")
     @classmethod

@@ -370,3 +370,184 @@ def test_mem0_exit_gates_taint_block_replay_determinism_and_qdrant_lock(tmp_path
     assert len(live_ctx.retrieved_memories) == 2
     assert LocalMem0Adapter.replay_from_trace(replayed.replayed_events, query="sign-off") == hits
     assert qdrant.search_calls == calls_before_replay
+
+
+def test_provider_rotation_audit_rate_limit_and_circuit_breaker_failover(tmp_path: Path) -> None:
+    """Verify OAuth/STS rotation, credential-free audit log, Redis/local rate limit, & breaker failover."""
+    import anyio
+
+    from harness.providers import (
+        ProviderCircuitOpenError,
+        ProviderRateLimit,
+        ProviderRateLimitError,
+        RedisTokenBucketRateLimiter,
+    )
+
+    now_ms = 1_000_000
+    mono_s = 100.0
+    vault = CredentialVault(tmp_path / "vault.json")
+
+    vault.save(
+        ProviderConfig(
+            provider=ProviderName.OPENAI,
+            api_key=SecretStr("sk-openai-expired-token-111"),
+            refresh_token=SecretStr("rt-openai-refresh-secret-999"),
+            expires_at_ms=now_ms + 5_000,  # within 30s leeway -> expired!
+        ),
+        set_active=True,
+    )
+    vault.save(
+        ProviderConfig(
+            provider=ProviderName.DEEPSEEK,
+            api_key=SecretStr("sk-deepseek-backup-secret-222"),
+        ),
+        set_active=False,
+    )
+    assert vault.get(ProviderName.OPENAI).public_view()["has_refresh_token"] is True
+    assert vault.get(ProviderName.OPENAI).public_view()["is_expired"] is True
+
+    class _FakeRefresher:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def refresh(self, config: ProviderConfig) -> ProviderConfig:
+            self.calls += 1
+            return ProviderConfig(
+                provider=config.provider,
+                api_key=SecretStr("sk-openai-fresh-token-333"),
+                refresh_token=SecretStr("rt-openai-refresh-secret-next"),
+                expires_at_ms=now_ms + 3_600_000,
+            )
+
+    class _FlakyFailoverHttp:
+        def __init__(self) -> None:
+            self.openai_calls = 0
+            self.deepseek_calls = 0
+            self.fail_openai = False
+
+        async def post_json(
+            self,
+            url: str,
+            *,
+            headers: dict[str, str],
+            payload: dict[str, Any],
+            timeout_s: float,
+        ) -> dict[str, Any]:
+            if "api.openai.com" in url:
+                self.openai_calls += 1
+                if self.fail_openai:
+                    # Simulate upstream error accidentally echoing a secret to verify scrubber
+                    raise RuntimeError(
+                        f"429 upstream error for key {headers.get('Authorization', '')}"
+                    )
+                return {
+                    "model": payload["model"],
+                    "choices": [{"message": {"content": "from-openai"}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 4},
+                }
+            self.deepseek_calls += 1
+            return {
+                "model": payload["model"],
+                "choices": [{"message": {"content": "from-deepseek"}}],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 5},
+            }
+
+    refresher = _FakeRefresher()
+    http = _FlakyFailoverHttp()
+    audit_path = tmp_path / "provider_audit.jsonl"
+    reg = ProviderRegistry(
+        vault=vault,
+        http_client=http,
+        refresher=refresher,
+        rate_limits={ProviderName.OPENAI: ProviderRateLimit(requests_per_minute=2, burst=2)},
+        breaker_threshold=2,
+        breaker_cooldown_ms=10_000,
+        fallback_providers=[ProviderName.DEEPSEEK],
+        audit_path=audit_path,
+        clock_ms=lambda: now_ms,
+        monotonic=lambda: mono_s,
+    )
+
+    async def _exercise() -> None:
+        # 1. Expired OpenAI credential triggers automatic refresh + rotation_version bump + audit log
+        r1 = await reg.chat(
+            [ChatMessage(role="user", content="hello")],
+            actor="alice",
+            run_id="run_audit_1",
+        )
+        assert r1.provider is ProviderName.OPENAI
+        assert r1.text == "from-openai"
+        assert refresher.calls == 1
+        assert vault.get(ProviderName.OPENAI).rotation_version == 2
+        assert (
+            vault.get(ProviderName.OPENAI).api_key.get_secret_value()  # type: ignore[union-attr]
+            == "sk-openai-fresh-token-333"
+        )
+
+        # 2. Second request consumes remaining burst token
+        r2 = await reg.chat([ChatMessage(role="user", content="second")], actor="alice")
+        assert r2.provider is ProviderName.OPENAI
+
+        # 3. Third request hits OpenAI rate limit -> logs rate_limited + fails over to DeepSeek!
+        r3 = await reg.chat([ChatMessage(role="user", content="third")], actor="alice")
+        assert r3.provider is ProviderName.DEEPSEEK
+        assert r3.text == "from-deepseek"
+
+        # Without fallback_providers, OpenAI rate limit raises ProviderRateLimitError
+        with pytest.raises(ProviderRateLimitError):
+            await reg.chat(
+                [ChatMessage(role="user", content="strict")],
+                fallback_providers=(),
+            )
+
+        # Advance monotonic clock by 60s to refill OpenAI bucket, then fail OpenAI twice to OPEN breaker
+        nonlocal mono_s
+        mono_s += 60.0
+        http.fail_openai = True
+        calls_before_open = http.openai_calls
+        r4 = await reg.chat([ChatMessage(role="user", content="fail1")], actor="bob")
+        assert r4.provider is ProviderName.DEEPSEEK
+        r5 = await reg.chat([ChatMessage(role="user", content="fail2")], actor="bob")
+        assert r5.provider is ProviderName.DEEPSEEK
+        assert reg.breaker_status()["openai"] == "open"
+        assert http.openai_calls == calls_before_open + 2
+
+        # Next call short-circuits OpenAI immediately without hitting http.openai_calls
+        r6 = await reg.chat([ChatMessage(role="user", content="shortcircuit")], actor="bob")
+        assert r6.provider is ProviderName.DEEPSEEK
+        assert http.openai_calls == calls_before_open + 2
+
+        with pytest.raises(ProviderCircuitOpenError):
+            await reg.chat(
+                [ChatMessage(role="user", content="no_fallback")],
+                fallback_providers=(),
+            )
+
+        # Distributed Redis token bucket rate limiter check
+        redis_counts: dict[str, int] = {}
+
+        class _StubRedisCounter:
+            async def incr(self, key: str) -> int:
+                redis_counts[key] = redis_counts.get(key, 0) + 1
+                return redis_counts[key]
+
+            async def pexpire(self, key: str, ttl_ms: int) -> bool:
+                return True
+
+        rlim = RedisTokenBucketRateLimiter(_StubRedisCounter())
+        lim = ProviderRateLimit(requests_per_minute=2, burst=2)
+        assert await rlim.allow(ProviderName.OPENAI, limit=lim) is True
+        assert await rlim.allow(ProviderName.OPENAI, limit=lim) is True
+        assert await rlim.allow(ProviderName.OPENAI, limit=lim) is False
+
+    anyio.run(_exercise)
+
+    audit_text = audit_path.read_text(encoding="utf-8")
+    assert payload_contains_secrets(audit_text, vault.known_secrets()) is None
+    assert "sk-openai-expired-token-111" not in audit_text
+    assert "sk-openai-fresh-token-333" not in audit_text
+    assert "rt-openai-refresh-secret-999" not in audit_text
+    events = [e["event"] for e in reg.recent_audit(limit=50)]
+    for expected in ("credential_rotate", "chat", "rate_limited", "error", "circuit_open", "failover"):
+        assert expected in events
+    assert any(e.get("actor") == "alice" and e.get("run_id") == "run_audit_1" for e in reg.recent_audit(50))

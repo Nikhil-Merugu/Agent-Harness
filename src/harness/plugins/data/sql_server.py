@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
 import re
 import sqlite3
@@ -201,14 +202,14 @@ class SQLiteSqlBackend:
         return sqlite3.connect(uri, uri=True)
 
     def execute_readonly(self, sql: str) -> tuple[list[str], list[list[Any]]]:
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             cur = conn.execute(sql)
             cols = [str(desc[0]) for desc in (cur.description or ())]
             rows = [list(row) for row in cur.fetchall()]
             return cols, rows
 
     def list_schema(self) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             tables = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') ORDER BY name"
             ).fetchall()
