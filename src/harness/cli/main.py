@@ -22,16 +22,35 @@ from harness.adapters.mcp_proxy import (
     SubprocessMCPUpstream,
     load_mcp_policy,
 )
+from harness.plugins.config import validate_plugin_config_file
 from harness.plugins.data import build_fs_mcp_server, build_sql_mcp_server
 from harness.studio import serve_frontend, serve_studio
 from harness.trace.replay import ReplayResult, TraceReplayEngine
 from harness.trace.writer import read_trace
+from harness.workflows import (
+    load_workflow_file,
+    render_graphviz,
+    render_mermaid,
+    validate_workflow_file,
+)
 
 app = typer.Typer(
     name="harness",
     help="Deterministic agent execution runtime and evaluation CLI.",
     no_args_is_help=True,
 )
+config_app = typer.Typer(
+    name="config",
+    help="Validate and inspect declarative plugin YAML configurations.",
+    no_args_is_help=True,
+)
+app.add_typer(config_app, name="config")
+workflow_app = typer.Typer(
+    name="workflow",
+    help="Validate and visualize declarative workflow DAG YAML definitions.",
+    no_args_is_help=True,
+)
+app.add_typer(workflow_app, name="workflow")
 console = Console()
 
 
@@ -580,6 +599,95 @@ def frontend_command(
         )
 
     serve_frontend(host=host, port=port, api_base_url=api_url, on_ready=_on_ready)
+
+
+@config_app.command("validate")
+def config_validate_command(
+    path: Annotated[Path, typer.Argument(help="Path to declarative plugins YAML config file.")],
+    strict_env: Annotated[
+        bool,
+        typer.Option("--strict-env", help="Fail if any ${ENV_VAR} placeholder is unset."),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit validation result as JSON."),
+    ] = False,
+) -> None:
+    """Validate plugin YAML syntax, schemas, version constraints, and dependency order."""
+    res = validate_plugin_config_file(path, strict_env=strict_env)
+    if json_output:
+        typer.echo(json.dumps(res.to_dict(), indent=2))
+    else:
+        if res.valid:
+            console.print(
+                f"[green]VALID[/green] {path} ({res.plugin_count} plugin(s); order: {', '.join(res.init_order) or 'none'})"
+            )
+        else:
+            console.print(f"[red]INVALID[/red] {path}")
+            for err in res.errors:
+                console.print(f"  - {err}")
+    if not res.valid:
+        raise typer.Exit(code=1)
+
+
+@workflow_app.command("validate")
+def workflow_validate_command(
+    path: Annotated[Path, typer.Argument(help="Path to declarative workflow YAML file.")],
+    strict_env: Annotated[
+        bool,
+        typer.Option("--strict-env", help="Fail if any ${ENV_VAR} placeholder is unset."),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit validation result as JSON."),
+    ] = False,
+) -> None:
+    """Validate workflow YAML schema, node references, and strict DAG acyclicity."""
+    res = validate_workflow_file(path, strict_env=strict_env)
+    if json_output:
+        typer.echo(json.dumps(res.to_dict(), indent=2))
+    else:
+        if res.valid:
+            console.print(
+                f"[green]VALID[/green] {res.workflow_name} ({res.node_count} nodes, "
+                f"{res.edge_count} edges; order: {', '.join(res.execution_order)})"
+            )
+        else:
+            console.print(f"[red]INVALID[/red] {path}")
+            for err in res.errors:
+                console.print(f"  - {err}")
+    if not res.valid:
+        raise typer.Exit(code=1)
+
+
+@workflow_app.command("visualize")
+def workflow_visualize_command(
+    path: Annotated[Path, typer.Argument(help="Path to declarative workflow YAML file.")],
+    fmt: Annotated[
+        str,
+        typer.Option("--format", "-f", help="Output diagram format: 'mermaid' or 'dot'."),
+    ] = "mermaid",
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", "-o", help="Optional output file path."),
+    ] = None,
+) -> None:
+    """Render a declarative workflow DAG as Mermaid flowchart or Graphviz DOT."""
+    wf = load_workflow_file(path)
+    norm = fmt.strip().lower()
+    if norm == "mermaid":
+        rendered = render_mermaid(wf)
+    elif norm in {"dot", "graphviz"}:
+        rendered = render_graphviz(wf)
+    else:
+        console.print(f"[red]Unsupported workflow format:[/red] {fmt} (use 'mermaid' or 'dot')")
+        raise typer.Exit(code=2)
+
+    if output is not None:
+        output.write_text(rendered, encoding="utf-8")
+        console.print(f"Wrote {norm} diagram to {output}")
+    else:
+        typer.echo(rendered, nl=False)
 
 
 if __name__ == "__main__":

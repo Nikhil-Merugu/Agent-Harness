@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import functools
 import json
 import threading
@@ -11,7 +12,7 @@ import uuid
 from collections.abc import Callable, Coroutine, Sequence
 from pathlib import Path
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Self, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, Self, TypeVar, cast, overload
 
 import anyio
 import anyio.from_thread
@@ -57,7 +58,13 @@ from harness.guards.taint import (
     detect_json_structure_drift,
     detect_shell_metacharacters,
 )
-from harness.tools.decorator import reset_active_session, set_active_session, tool
+from harness.telemetry import HarnessSpan, baggage_scope, start_span
+from harness.tools.decorator import (
+    get_active_session,
+    reset_active_session,
+    set_active_session,
+    tool,
+)
 from harness.tools.executor import ToolExecutor
 from harness.tools.registry import (
     PostContractFn,
@@ -74,6 +81,7 @@ from harness.trace.events import (
     RunStarted,
     ToolFinished,
     ToolStarted,
+    TraceSpanCompleted,
 )
 from harness.trace.writer import (
     AsyncJsonlSink,
@@ -100,6 +108,11 @@ _T = TypeVar("_T")
 if TYPE_CHECKING:
     from harness.cache import CacheBackend
     from harness.config import Settings
+    from harness.plugins.base import PluginRegistry
+    from harness.plugins.config import PluginManager
+    from harness.plugins.executors import ToolExecutorPlugin
+    from harness.plugins.guards import GuardPlugin
+    from harness.plugins.memory import MemoryPlugin
     from harness.skills.loader import SkillDefinition
     from harness.studio.observability import HarnessMetrics
     from harness.tools.registry import ToolSpec
@@ -122,6 +135,86 @@ def _run_coro_sync(fn: Callable[[], Coroutine[Any, Any, _T]]) -> _T:
             return anyio.run(fn)
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         return pool.submit(anyio.run, fn).result()
+
+
+class TraceSpanContext:
+    """Async context manager recording latency, outcome, & attributes as a trace span."""
+
+    def __init__(
+        self,
+        span_name: str,
+        *,
+        attributes: dict[str, Any] | None = None,
+        session: Session | None = None,
+        harness: Harness | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.span_name = span_name
+        self.attributes: dict[str, Any] = dict(attributes or {})
+        self._session = session
+        self._harness = harness
+        self._monotonic = monotonic
+        self._start = 0.0
+        self.latency_ms: float = 0.0
+        self.outcome: Literal["ok", "error"] = "ok"
+        self.error: str | None = None
+        self.event: TraceSpanCompleted | None = None
+
+    def set_attribute(self, key: str, value: Any) -> None:
+        self.attributes[key] = value
+
+    async def __aenter__(self) -> Self:
+        self._start = self._monotonic()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self.latency_ms = max(0.0, (self._monotonic() - self._start) * 1000.0)
+        if exc_type is not None:
+            self.outcome = "error"
+            self.error = f"{exc_type.__name__}: {exc_val}"
+        else:
+            self.outcome = "ok"
+            self.error = None
+
+        sess = self._session or get_active_session()
+        if sess is not None:
+            self.event = sess._tracer.emit(
+                TraceSpanCompleted,
+                step=sess._steps,
+                span_name=self.span_name,
+                outcome=self.outcome,
+                latency_ms=self.latency_ms,
+                attributes=dict(self.attributes),
+                error=self.error,
+            )
+            return
+
+        if self._harness is not None:
+            run_id = "harness_spans"
+            seq = len(self._harness.recorded_spans)
+            ev = TraceSpanCompleted(
+                run_id=run_id,
+                seq=seq,
+                ts=time.time(),
+                step=0,
+                span_name=self.span_name,
+                outcome=self.outcome,
+                latency_ms=self.latency_ms,
+                attributes=dict(self.attributes),
+                error=self.error,
+            )
+            self._harness.recorded_spans.append(ev)
+            self.event = ev
+            if (
+                self._harness.plugin_manager is not None
+                and self._harness.plugin_manager.trace_multiplexer is not None
+            ):
+                await self._harness.plugin_manager.trace_multiplexer.emit(ev)
 
 
 class Session:
@@ -157,6 +250,7 @@ class Session:
         security_log_path: str | Path | None = None,
         on_tainted_write_blocked: Callable[[TaintIncident], Any] | None = None,
         metrics: HarnessMetrics | None = None,
+        user_id: str | None = None,
         tainted: bool = False,
         taint_sources: Sequence[str] = (),
         mode: ExecutionMode | str = ExecutionMode.AUTONOMOUS,
@@ -166,6 +260,11 @@ class Session:
         skill: SkillDefinition | None = None,
         goal_check: GoalCheckFn | None = None,
         dlq: TraceDeadLetterQueue | Path | str | None = None,
+        plugin_registry: PluginRegistry | None = None,
+        executor_plugin: ToolExecutorPlugin | None = None,
+        tool_executors: dict[str, ToolExecutorPlugin] | None = None,
+        guard_plugins: Sequence[GuardPlugin] | None = None,
+        memory_plugin: MemoryPlugin | None = None,
         _start_seq: int = 0,
         _emit_run_started: bool = True,
         _prior_elapsed_ms: float = 0.0,
@@ -183,6 +282,7 @@ class Session:
             _validate_identifier(parent_run_id)
         self.parent_run_id = parent_run_id
         self.spawn_depth = max(0, spawn_depth)
+        self.user_id = user_id
         self.registry = registry
         self.task = task
         self.budgets = budgets or Budgets()
@@ -202,6 +302,7 @@ class Session:
         self._steps = 0
         self._tool_calls = 0
         self._total_tokens = 0
+        self._cost_usd = 0.0
         self._repairs = 0
         self._per_tool_calls: dict[str, int] = {}
         self._completed_tools: set[str] = set()
@@ -227,6 +328,7 @@ class Session:
         self._reserved_steps = 0
         self._reserved_tool_calls = 0
         self._reserved_tokens = 0
+        self._reserved_cost_usd = 0.0
         self._executing_depth = 0
         self._pending_budget_halt: tuple[ReasonCode, str] | None = None
 
@@ -245,6 +347,28 @@ class Session:
             monotonic=monotonic,
         )
         self._executor = executor or ToolExecutor(monotonic=monotonic)
+        self._plugin_registry = plugin_registry
+        self._tool_executors: dict[str, ToolExecutorPlugin] = dict(tool_executors or {})
+        self._executor_plugin = executor_plugin
+        self._guard_plugins: list[GuardPlugin] | None = (
+            list(guard_plugins) if guard_plugins is not None else None
+        )
+        self._memory_plugin = memory_plugin
+        if self._plugin_registry is not None:
+            from harness.plugins.base import PluginType
+            from harness.plugins.executors import ToolExecutorPlugin as _TEP
+            from harness.plugins.memory import MemoryPlugin as _MP
+
+            if self._executor_plugin is None:
+                for p in self._plugin_registry.list(PluginType.EXECUTOR, enabled_only=True):
+                    if isinstance(p, _TEP):
+                        self._executor_plugin = p
+                        break
+            if self._memory_plugin is None:
+                for p in self._plugin_registry.list(PluginType.MEMORY, enabled_only=True):
+                    if isinstance(p, _MP):
+                        self._memory_plugin = p
+                        break
         self._cache = cache
         self._default_read_ttl_seconds = default_read_ttl_seconds
         backend_clock_ms = getattr(cache, "_clock_ms", None) if cache is not None else None
@@ -266,6 +390,24 @@ class Session:
         self._mode = ExecutionMode(mode)
         self._pending_call: dict[str, Any] | None = None
         self._approved_call_ids: set[str] = {approved_call_id} if approved_call_id else set()
+        self._baggage_ctx: contextlib.AbstractContextManager[Any] | None = baggage_scope(
+            session_id=resolved_run_id, user_id=user_id
+        )
+        self._baggage_ctx.__enter__()
+        span_attrs: dict[str, Any] = {
+            "run_id": resolved_run_id,
+            "task": self.task,
+            "mode": self._mode.value,
+        }
+        if user_id is not None:
+            span_attrs["user_id"] = user_id
+        if parent_run_id is not None:
+            span_attrs["parent_run_id"] = parent_run_id
+        self._otel_span: HarnessSpan | None = start_span(
+            "session.run",
+            component="session",
+            attributes=span_attrs,
+        ).begin()
 
         if _emit_run_started:
             self._tracer.emit(
@@ -668,6 +810,15 @@ class Session:
         return self._total_tokens
 
     @property
+    def cost_incurred(self) -> float:
+        return round(self._cost_usd, 6)
+
+    def record_cost(self, cost_usd: float) -> None:
+        """Accumulate USD spend against the session's `cost_budget_usd`."""
+        with self._budget_lock:
+            self._cost_usd += max(0.0, float(cost_usd))
+
+    @property
     def repairs(self) -> int:
         return self._repairs
 
@@ -738,6 +889,13 @@ class Session:
     def remaining_wall_time_ms(self) -> int:
         return max(0, int(self.budgets.max_wall_time_ms - self._elapsed_ms()))
 
+    @property
+    def remaining_cost_usd(self) -> float | None:
+        if self.budgets.cost_budget_usd is None:
+            return None
+        with self._budget_lock:
+            return max(0.0, float(self.budgets.cost_budget_usd) - self._cost_usd - self._reserved_cost_usd)
+
     def activate_skill(self, skill: SkillDefinition) -> list[str]:
         """Bind a `SKILL.md` bundle, dynamically masking visible & callable tools."""
         self._active_skill = skill
@@ -778,6 +936,8 @@ class Session:
             self._reserved_steps += max(0, child_budgets.max_steps)
             self._reserved_tool_calls += max(0, child_budgets.max_tool_calls)
             self._reserved_tokens += max(0, child_budgets.max_tokens)
+            if child_budgets.cost_budget_usd is not None:
+                self._reserved_cost_usd += max(0.0, float(child_budgets.cost_budget_usd))
 
     def consume_child_usage(
         self,
@@ -785,28 +945,49 @@ class Session:
         steps: int = 0,
         tool_calls: int = 0,
         tokens: int = 0,
+        cost_usd: float = 0.0,
         reserved: Budgets | None = None,
         child_tainted: bool = False,
         child_label: str = "subagent",
     ) -> ReasonCode | None:
-        """Release any child budget reservation, bill actual child usage, & check parent caps."""
+        """Release any child budget reservation, bill actual child usage, & check carved/parent caps."""
         with self._budget_lock:
+            overrun_reason: ReasonCode | None = None
             if reserved is not None:
+                if steps > reserved.max_steps:
+                    overrun_reason = ReasonCode.BUDGET_STEPS
+                elif tool_calls > reserved.max_tool_calls:
+                    overrun_reason = ReasonCode.BUDGET_TOOL_CALLS
+                elif tokens > reserved.max_tokens or (
+                    reserved.cost_budget_usd is not None
+                    and cost_usd > float(reserved.cost_budget_usd) + 1e-9
+                ):
+                    overrun_reason = ReasonCode.BUDGET_TOKENS
+
                 self._reserved_steps = max(0, self._reserved_steps - reserved.max_steps)
                 self._reserved_tool_calls = max(
                     0, self._reserved_tool_calls - reserved.max_tool_calls
                 )
                 self._reserved_tokens = max(0, self._reserved_tokens - reserved.max_tokens)
+                if reserved.cost_budget_usd is not None:
+                    self._reserved_cost_usd = max(
+                        0.0, self._reserved_cost_usd - float(reserved.cost_budget_usd)
+                    )
             self._steps += max(0, steps)
             self._tool_calls += max(0, tool_calls)
             self._total_tokens += max(0, tokens)
-            breach: ReasonCode | None = None
-            if self._steps > self.budgets.max_steps:
-                breach = ReasonCode.BUDGET_STEPS
-            elif self._tool_calls > self.budgets.max_tool_calls:
-                breach = ReasonCode.BUDGET_TOOL_CALLS
-            elif self._total_tokens > self.budgets.max_tokens:
-                breach = ReasonCode.BUDGET_TOKENS
+            self._cost_usd += max(0.0, float(cost_usd))
+            breach: ReasonCode | None = overrun_reason
+            if breach is None:
+                if self._steps > self.budgets.max_steps:
+                    breach = ReasonCode.BUDGET_STEPS
+                elif self._tool_calls > self.budgets.max_tool_calls:
+                    breach = ReasonCode.BUDGET_TOOL_CALLS
+                elif self._total_tokens > self.budgets.max_tokens or (
+                    self.budgets.cost_budget_usd is not None
+                    and self._cost_usd > float(self.budgets.cost_budget_usd) + 1e-9
+                ):
+                    breach = ReasonCode.BUDGET_TOKENS
         if child_tainted:
             self.mark_tainted(child_label)
         return breach
@@ -829,6 +1010,14 @@ class Session:
         self._is_tainted = True
         if source not in self._taint_sources:
             self._taint_sources.append(source)
+        with start_span(
+            "taint.marked",
+            component="guards",
+            attributes={"run_id": self.run_id, "source": source},
+        ):
+            pass
+        if self._metrics is not None:
+            self._metrics.record_taint_event()
 
     def _elapsed_ms(self) -> float:
         return self._prior_elapsed_ms + max(0.0, (self._monotonic() - self._start_monotonic) * 1000.0)
@@ -836,6 +1025,15 @@ class Session:
     def record_model_turn(self, turn: ModelTurn) -> None:
         """Record an optional LLM proposal turn for token accounting and trace replay."""
         self._total_tokens += turn.usage.total
+        if self._metrics is not None and turn.usage.total > 0:
+            self._metrics.record_model_usage(
+                provider="session",
+                model="model_turn",
+                input_tokens=turn.usage.input_tokens,
+                output_tokens=turn.usage.output_tokens,
+                run_id=self.run_id,
+                outcome="ok",
+            )
         self._tracer.emit(
             ModelProposed,
             step=self._steps,
@@ -843,6 +1041,46 @@ class Session:
             usage=turn.usage,
             latency_ms=turn.latency_ms,
         )
+
+    def _emit_guard_verdict(
+        self,
+        *,
+        step: int,
+        guard: str,
+        call_id: str | None,
+        verdict: Verdict,
+        duration_ms: float = 0.0,
+        tool: str | None = None,
+    ) -> None:
+        self._tracer.emit(
+            GuardVerdict,
+            step=step,
+            guard=guard,
+            call_id=call_id,
+            verdict=verdict,
+        )
+        if self._metrics is not None:
+            self._metrics.record_guard_verdict(
+                guard=guard,
+                verdict_kind=verdict.kind.value,
+                reason_code=verdict.reason.value if verdict.reason is not None else None,
+                duration_ms=duration_ms,
+            )
+        attrs: dict[str, Any] = {
+            "guard": guard,
+            "verdict": verdict.kind.value,
+            "step": step,
+        }
+        if tool is not None:
+            attrs["tool"] = tool
+        if call_id is not None:
+            attrs["call_id"] = call_id
+        if verdict.reason is not None:
+            attrs["reason_code"] = verdict.reason.value
+        with start_span(f"guard.{guard}", component="guards", attributes=attrs) as span:
+            span.set_attribute("duration_ms", round(duration_ms, 3))
+            if verdict.kind is not VerdictKind.ALLOW:
+                span.set_status("ERROR", verdict.message)
 
     def execute_sync(
         self,
@@ -886,14 +1124,15 @@ class Session:
         step = self._steps
 
         # 0. Pre-parse run-level budgets so malformed calls cannot bypass limits.
+        t_guard = self._monotonic()
         pre_budget = self._check_run_budgets(estimated_tokens=estimated_tokens)
         if pre_budget is not None:
-            self._tracer.emit(
-                GuardVerdict,
+            self._emit_guard_verdict(
                 step=step,
                 guard=self._budget_guard.name,
                 call_id=call_id,
                 verdict=pre_budget,
+                duration_ms=(self._monotonic() - t_guard) * 1000.0,
             )
             assert pre_budget.reason is not None
             return self._halt(
@@ -903,22 +1142,31 @@ class Session:
             )
 
         # 1. Parse raw call proposal (handles truncated/malformed JSON safely).
+        t_guard = self._monotonic()
         parsed = parse_tool_call(raw_call, default_call_id=call_id)
         if isinstance(parsed, ContractViolation):
             self._steps += 1
             verdict = Verdict.repair(parsed.code, parsed.message)
-            self._tracer.emit(
-                GuardVerdict,
+            self._emit_guard_verdict(
                 step=step,
                 guard="parse",
                 call_id=call_id,
                 verdict=verdict,
+                duration_ms=(self._monotonic() - t_guard) * 1000.0,
+                tool=parsed.tool,
             )
+            if self._metrics is not None:
+                self._metrics.record_tool_call(
+                    tool=parsed.tool,
+                    outcome="repair",
+                    error_type=parsed.code.value,
+                )
             return self._handle_repair(parsed, step=step)
 
         call = parsed
 
         # 2. Tool lookup.
+        t_guard = self._monotonic()
         spec = self.registry.get(call.tool)
         if spec is None:
             self._steps += 1
@@ -929,13 +1177,20 @@ class Session:
                 hint="Use an available registered tool.",
                 recoverable=False,
             )
-            self._tracer.emit(
-                GuardVerdict,
+            self._emit_guard_verdict(
                 step=step,
                 guard="registry",
                 call_id=call.call_id,
                 verdict=Verdict.reject(violation.code, violation.message),
+                duration_ms=(self._monotonic() - t_guard) * 1000.0,
+                tool=call.tool,
             )
+            if self._metrics is not None:
+                self._metrics.record_tool_call(
+                    tool=call.tool,
+                    outcome="reject",
+                    error_type=violation.code.value,
+                )
             return violation
 
         ctx = GuardContext(
@@ -948,23 +1203,32 @@ class Session:
             tool_calls=self._tool_calls,
             total_tokens=self._total_tokens + max(0, estimated_tokens),
             elapsed_ms=self._elapsed_ms(),
+            cost_usd=self._cost_usd,
             per_tool_calls=dict(self._per_tool_calls),
             allowed_tools=self._allowed_tools,
             denied_tools=self._denied_tools,
         )
 
         # 3. Schema guard.
+        t_guard = self._monotonic()
         schema_verdict = self._schema_guard.check(ctx)
-        self._tracer.emit(
-            GuardVerdict,
+        self._emit_guard_verdict(
             step=step,
             guard=self._schema_guard.name,
             call_id=call.call_id,
             verdict=schema_verdict,
+            duration_ms=(self._monotonic() - t_guard) * 1000.0,
+            tool=call.tool,
         )
         if schema_verdict.kind is not VerdictKind.ALLOW:
             self._steps += 1
             assert schema_verdict.reason is not None
+            if self._metrics is not None:
+                self._metrics.record_tool_call(
+                    tool=call.tool,
+                    outcome="repair",
+                    error_type=schema_verdict.reason.value,
+                )
             return self._handle_repair(
                 ContractViolation(
                     code=schema_verdict.reason,
@@ -978,48 +1242,120 @@ class Session:
             )
 
         # 4. Pre-flight contracts (`requires=[...]` + custom predicates).
+        t_guard = self._monotonic()
         pre_verdict, pre_violation = self._pre_guard.evaluate(ctx)
-        self._tracer.emit(
-            GuardVerdict,
+        self._emit_guard_verdict(
             step=step,
             guard=self._pre_guard.name,
             call_id=call.call_id,
             verdict=pre_verdict,
+            duration_ms=(self._monotonic() - t_guard) * 1000.0,
+            tool=call.tool,
         )
         if pre_verdict.kind is VerdictKind.REPAIR:
             self._steps += 1
             assert pre_violation is not None
+            if self._metrics is not None:
+                self._metrics.record_tool_call(
+                    tool=call.tool,
+                    outcome="repair",
+                    error_type=pre_violation.code.value,
+                )
             repair_violation = pre_violation.model_copy(update={"recoverable": True})
             return self._handle_repair(repair_violation, step=step, call_id=call.call_id)
         if pre_verdict.kind is VerdictKind.REJECT:
             self._steps += 1
             assert pre_violation is not None
+            if self._metrics is not None:
+                self._metrics.record_tool_call(
+                    tool=call.tool,
+                    outcome="reject",
+                    error_type=pre_violation.code.value,
+                )
             return pre_violation.model_copy(update={"recoverable": False})
 
         # 5. Policy, execution-mode & taint guards.
+        t_guard = self._monotonic()
         policy_verdict, policy_violation = self._policy_guard.evaluate(ctx)
-        self._tracer.emit(
-            GuardVerdict,
+        self._emit_guard_verdict(
             step=step,
             guard=self._policy_guard.name,
             call_id=call.call_id,
             verdict=policy_verdict,
+            duration_ms=(self._monotonic() - t_guard) * 1000.0,
+            tool=call.tool,
         )
         if policy_verdict.kind is not VerdictKind.ALLOW:
             self._steps += 1
             assert policy_violation is not None
+            if self._metrics is not None:
+                self._metrics.record_tool_call(
+                    tool=call.tool,
+                    outcome="reject",
+                    error_type=policy_violation.code.value,
+                )
+            await self._notify_guard_triggered(
+                self._policy_guard.name, call, policy_violation.code, policy_violation.message
+            )
             return policy_violation.model_copy(update={"recoverable": False})
+
+        active_guard_plugins = self._active_guard_plugins()
+        if active_guard_plugins:
+            from harness.plugins.guards import SemanticSimilarityGuard, run_guard_plugins
+
+            t_guard = self._monotonic()
+            trig_guard, plugin_violation = await run_guard_plugins(
+                active_guard_plugins, call, self
+            )
+            if plugin_violation is not None and trig_guard is not None:
+                verdict = (
+                    Verdict.repair(plugin_violation.code, plugin_violation.message)
+                    if plugin_violation.recoverable
+                    else Verdict.reject(plugin_violation.code, plugin_violation.message)
+                )
+                self._emit_guard_verdict(
+                    step=step,
+                    guard=f"plugin:{trig_guard.name}",
+                    call_id=call.call_id,
+                    verdict=verdict,
+                    duration_ms=(self._monotonic() - t_guard) * 1000.0,
+                    tool=call.tool,
+                )
+                self._steps += 1
+                if self._metrics is not None:
+                    self._metrics.record_tool_call(
+                        tool=call.tool,
+                        outcome="repair" if plugin_violation.recoverable else "reject",
+                        error_type=plugin_violation.code.value,
+                    )
+                for gp in active_guard_plugins:
+                    if isinstance(gp, SemanticSimilarityGuard) and gp is not trig_guard:
+                        gp.record_rejected(self.run_id, call)
+                await self._notify_guard_triggered(
+                    trig_guard.name, call, plugin_violation.code, plugin_violation.message
+                )
+                if plugin_violation.recoverable:
+                    return self._handle_repair(
+                        plugin_violation, step=step, call_id=call.call_id
+                    )
+                return plugin_violation
 
         if self._mode is ExecutionMode.PLAN and spec.side_effect is SideEffect.WRITE:
             msg = f"PLAN mode forbids SideEffect.WRITE tool '{call.tool}'"
-            self._tracer.emit(
-                GuardVerdict,
+            self._emit_guard_verdict(
                 step=step,
                 guard="mode.plan",
                 call_id=call.call_id,
                 verdict=Verdict.reject(ReasonCode.TOOL_NOT_ALLOWED, msg),
+                tool=call.tool,
             )
             self._steps += 1
+            if self._metrics is not None:
+                self._metrics.record_tool_call(
+                    tool=call.tool,
+                    outcome="reject",
+                    error_type=ReasonCode.TOOL_NOT_ALLOWED.value,
+                )
             return ContractViolation(
                 code=ReasonCode.TOOL_NOT_ALLOWED,
                 tool=call.tool,
@@ -1033,12 +1369,12 @@ class Session:
         ):
             if call.call_id in self._approved_call_ids:
                 self._approved_call_ids.discard(call.call_id)
-                self._tracer.emit(
-                    GuardVerdict,
+                self._emit_guard_verdict(
                     step=step,
                     guard="mode.supervised",
                     call_id=call.call_id,
                     verdict=Verdict.allow(),
+                    tool=call.tool,
                 )
             else:
                 msg = f"SUPERVISED mode requires human approval for '{call.tool}'"
@@ -1047,12 +1383,12 @@ class Session:
                     "tool": call.tool,
                     "args": dict(call.args),
                 }
-                self._tracer.emit(
-                    GuardVerdict,
+                self._emit_guard_verdict(
                     step=step,
                     guard="mode.supervised",
                     call_id=call.call_id,
                     verdict=Verdict.reject(ReasonCode.TOOL_NOT_ALLOWED, msg),
+                    tool=call.tool,
                 )
                 return self._halt(
                     status=RunStatus.HALTED_NEEDS_HUMAN,
@@ -1061,11 +1397,11 @@ class Session:
                 )
 
         if spec.side_effect is SideEffect.WRITE:
+            t_guard = self._monotonic()
             shell_hits = detect_shell_metacharacters(call.args)
             if shell_hits:
                 self._heuristic_signals.extend(shell_hits)
-                self._tracer.emit(
-                    GuardVerdict,
+                self._emit_guard_verdict(
                     step=step,
                     guard="taint.scanner",
                     call_id=call.call_id,
@@ -1082,9 +1418,17 @@ class Session:
                         ),
                         message=f"heuristic_signals={','.join(shell_hits)}",
                     ),
+                    duration_ms=(self._monotonic() - t_guard) * 1000.0,
+                    tool=call.tool,
                 )
                 if self._block_heuristic_shell_writes:
                     self._steps += 1
+                    if self._metrics is not None:
+                        self._metrics.record_tool_call(
+                            tool=call.tool,
+                            outcome="reject",
+                            error_type=ReasonCode.ARG_POLICY_VIOLATION.value,
+                        )
                     return ContractViolation(
                         code=ReasonCode.ARG_POLICY_VIOLATION,
                         tool=call.tool,
@@ -1093,20 +1437,33 @@ class Session:
                         recoverable=False,
                     )
 
+        t_guard = self._monotonic()
         taint_verdict, taint_violation = self._taint_guard.evaluate(
             ctx,
             is_tainted=self._is_tainted,
             taint_sources=self.taint_sources,
         )
-        self._tracer.emit(
-            GuardVerdict,
+        self._emit_guard_verdict(
             step=step,
             guard=self._taint_guard.name,
             call_id=call.call_id,
             verdict=taint_verdict,
+            duration_ms=(self._monotonic() - t_guard) * 1000.0,
+            tool=call.tool,
         )
         if taint_verdict.kind is not VerdictKind.ALLOW:
             assert taint_violation is not None
+            with start_span(
+                "taint.blocked",
+                component="guards",
+                attributes={
+                    "run_id": self.run_id,
+                    "tool": call.tool,
+                    "call_id": call.call_id,
+                    "taint_sources": ",".join(self.taint_sources),
+                },
+            ) as taint_span:
+                taint_span.set_status("ERROR", taint_violation.message)
             incident = TaintIncident(
                 ts_ms=self._cache_clock_ms(),
                 run_id=self.run_id,
@@ -1126,7 +1483,8 @@ class Session:
                 self._metrics.record_taint_block()
                 self._metrics.record_tool_call(
                     tool=call.tool,
-                    outcome="halted" if self._halt_on_tainted_write else "blocked",
+                    outcome="tainted_write_blocked",
+                    error_type=taint_violation.code.value,
                 )
             if self._halt_on_tainted_write:
                 return self._halt(
@@ -1138,16 +1496,24 @@ class Session:
             return taint_violation
 
         # 6. Budget & per-tool rate-limit guard.
+        t_guard = self._monotonic()
         budget_verdict = self._budget_guard.check(ctx)
-        self._tracer.emit(
-            GuardVerdict,
+        self._emit_guard_verdict(
             step=step,
             guard=self._budget_guard.name,
             call_id=call.call_id,
             verdict=budget_verdict,
+            duration_ms=(self._monotonic() - t_guard) * 1000.0,
+            tool=call.tool,
         )
         if budget_verdict.kind is not VerdictKind.ALLOW:
             assert budget_verdict.reason is not None
+            if self._metrics is not None:
+                self._metrics.record_tool_call(
+                    tool=call.tool,
+                    outcome="reject",
+                    error_type=budget_verdict.reason.value,
+                )
             if budget_verdict.reason in _HALT_BUDGET_REASONS:
                 return self._halt(
                     status=RunStatus.BUDGET_EXCEEDED,
@@ -1164,13 +1530,15 @@ class Session:
             )
 
         # 7. Cycle detection & circuit breaker.
+        t_guard = self._monotonic()
         cycle_verdict = self._cycle_detector.check(ctx)
-        self._tracer.emit(
-            GuardVerdict,
+        self._emit_guard_verdict(
             step=step,
             guard=self._cycle_detector.name,
             call_id=call.call_id,
             verdict=cycle_verdict,
+            duration_ms=(self._monotonic() - t_guard) * 1000.0,
+            tool=call.tool,
         )
         if cycle_verdict.kind is not VerdictKind.ALLOW:
             assert cycle_verdict.reason is not None
@@ -1180,16 +1548,24 @@ class Session:
                 message=cycle_verdict.message,
             )
 
+        t_guard = self._monotonic()
         breaker_verdict = self._breaker.check(ctx)
-        self._tracer.emit(
-            GuardVerdict,
+        self._emit_guard_verdict(
             step=step,
             guard=self._breaker.name,
             call_id=call.call_id,
             verdict=breaker_verdict,
+            duration_ms=(self._monotonic() - t_guard) * 1000.0,
+            tool=call.tool,
         )
         if breaker_verdict.kind is not VerdictKind.ALLOW:
             assert breaker_verdict.reason is not None
+            if self._metrics is not None:
+                self._metrics.record_tool_call(
+                    tool=call.tool,
+                    outcome="reject",
+                    error_type=breaker_verdict.reason.value,
+                )
             if self._halt_on_circuit_open:
                 return self._halt(
                     status=RunStatus.HALTED_NEEDS_HUMAN,
@@ -1240,143 +1616,181 @@ class Session:
         outcome: ToolOutcome | None = None
         latency_ms = 0.0
 
-        if self._cache is not None:
-            from harness.cache import compute_cache_key, resolve_cache_policy
+        async with start_span(
+            f"tool.{call.tool}",
+            component="executor",
+            attributes={"tool": call.tool, "call_id": call.call_id, "step": step},
+        ) as tool_span:
+            if self._cache is not None:
+                from harness.cache import compute_cache_key, resolve_cache_policy
 
-            cacheable, cache_ttl_seconds = resolve_cache_policy(
-                spec, default_read_ttl_seconds=self._default_read_ttl_seconds
-            )
-            if cacheable:
-                cache_key = compute_cache_key(spec, validated_args, before_state)
-                t_cache = time.perf_counter()
-                cached_entry = await self._cache.get(cache_key)
-                if self._metrics is not None:
-                    self._metrics.record_cache_lookup(hit=cached_entry is not None)
-                if cached_entry is not None:
-                    cache_hit = True
-                    latency_ms = max(0.0, (time.perf_counter() - t_cache) * 1000.0)
-                    outcome = ToolOutcome(ok=True, output=cached_entry.output)
-                    self._tracer.emit(
-                        GuardVerdict,
-                        step=step,
-                        guard="cache",
-                        call_id=call.call_id,
-                        verdict=Verdict(kind=VerdictKind.ALLOW, message="cache_hit"),
-                    )
-
-        if outcome is None:
-            self._executing_depth += 1
-            try:
-                outcome, latency_ms = await self._executor.run(spec, validated_args)
-            finally:
-                self._executing_depth -= 1
-
-        post_violation: ContractViolation | None = None
-        if outcome.ok:
-            post_verdict, post_violation = self._post_guard.evaluate(
-                call, spec, outcome.output, before_state
-            )
-            self._tracer.emit(
-                GuardVerdict,
-                step=step,
-                guard=self._post_guard.name,
-                call_id=call.call_id,
-                verdict=post_verdict,
-            )
-            if post_violation is not None:
-                outcome = ToolOutcome(
-                    ok=False,
-                    error=post_violation.code,
-                    error_detail=post_violation.message,
+                cache_backend = type(self._cache).__name__.lower()
+                cacheable, cache_ttl_seconds = resolve_cache_policy(
+                    spec, default_read_ttl_seconds=self._default_read_ttl_seconds
                 )
+                if cacheable:
+                    cache_key = compute_cache_key(spec, validated_args, before_state)
+                    async with start_span(
+                        "cache.lookup",
+                        component="cache",
+                        attributes={"tool": call.tool, "backend": cache_backend},
+                    ) as cache_span:
+                        t_cache = time.perf_counter()
+                        cached_entry = await self._cache.get(cache_key)
+                        cache_lookup_ms = max(0.0, (time.perf_counter() - t_cache) * 1000.0)
+                        cache_span.set_attributes(hit=cached_entry is not None)
+                    if self._metrics is not None:
+                        self._metrics.record_cache_lookup(
+                            hit=cached_entry is not None,
+                            backend=cache_backend,
+                            latency_ms=cache_lookup_ms,
+                        )
+                    if cached_entry is not None:
+                        cache_hit = True
+                        latency_ms = cache_lookup_ms
+                        outcome = ToolOutcome(ok=True, output=cached_entry.output)
+                        self._emit_guard_verdict(
+                            step=step,
+                            guard="cache",
+                            call_id=call.call_id,
+                            verdict=Verdict(kind=VerdictKind.ALLOW, message="cache_hit"),
+                            duration_ms=cache_lookup_ms,
+                            tool=call.tool,
+                        )
 
-        should_taint = spec.is_untrusted or (
-            self._taint_all_reads and spec.side_effect is SideEffect.READ
-        )
-        if should_taint:
-            self.mark_tainted(call.tool)
-
-        scanned_payload = outcome.output if outcome.ok else outcome.error_detail
-        is_read = spec.side_effect is SideEffect.READ
-        signals = detect_injection_signals(scanned_payload, include_sql=is_read)
-        if is_read and outcome.ok:
-            signals.extend(
-                detect_json_structure_drift(
-                    call.tool, outcome.output, self._observed_read_schemas
-                )
-            )
-        if signals:
-            self._heuristic_signals.extend(signals)
-            if is_read and self._heuristic_taint:
-                self.mark_tainted(f"{call.tool}:heuristic")
-            self._tracer.emit(
-                GuardVerdict,
-                step=step,
-                guard="taint.scanner",
-                call_id=call.call_id,
-                verdict=Verdict(
-                    kind=VerdictKind.ALLOW,
-                    message=f"heuristic_signals={','.join(signals)}",
-                ),
-            )
-
-        if outcome.ok:
-            self._breaker.record_success(call.tool)
-            self._completed_tools.add(call.tool)
-            if (
-                not cache_hit
-                and self._cache is not None
-                and cacheable
-                and cache_key is not None
-            ):
-                from harness.cache import CacheEntry
-
-                now_ms = self._cache_clock_ms()
-                expires_at_ms = (
-                    now_ms + cache_ttl_seconds * 1000
-                    if cache_ttl_seconds is not None
-                    else None
-                )
-                await self._cache.set(
-                    CacheEntry(
-                        cache_key=cache_key,
-                        tool_name=spec.name,
-                        tool_version=spec.version,
-                        side_effect=spec.side_effect,
-                        output=outcome.output,
-                        created_at_ms=now_ms,
-                        expires_at_ms=expires_at_ms,
-                    )
-                )
-            if spec.state_updater is not None:
+            if outcome is None:
+                self._executing_depth += 1
                 try:
-                    spec.state_updater(call, outcome.output, self.state)
-                except Exception as exc:  # noqa: BLE001 - user hook boundary
-                    self._completed_tools.discard(call.tool)
+                    active_exec = self._tool_executors.get(call.tool) or self._executor_plugin
+                    if active_exec is not None:
+                        exec_res = await active_exec.execute(
+                            spec, validated_args, spec.timeout_ms, before_state
+                        )
+                        outcome = exec_res.to_tool_outcome()
+                        latency_ms = exec_res.latency_ms
+                    else:
+                        outcome, latency_ms = await self._executor.run(spec, validated_args)
+                finally:
+                    self._executing_depth -= 1
+
+            post_violation: ContractViolation | None = None
+            if outcome.ok:
+                t_post = self._monotonic()
+                post_verdict, post_violation = self._post_guard.evaluate(
+                    call, spec, outcome.output, before_state
+                )
+                self._emit_guard_verdict(
+                    step=step,
+                    guard=self._post_guard.name,
+                    call_id=call.call_id,
+                    verdict=post_verdict,
+                    duration_ms=(self._monotonic() - t_post) * 1000.0,
+                    tool=call.tool,
+                )
+                if post_violation is not None:
                     outcome = ToolOutcome(
                         ok=False,
-                        error=ReasonCode.TOOL_ERROR,
-                        error_detail=f"State updater raised {type(exc).__name__}: {exc}",
+                        error=post_violation.code,
+                        error_detail=post_violation.message,
                     )
-        else:
-            prev_brk = self._breaker.state_of(call.tool)
-            new_brk = self._breaker.record_failure(
-                call.tool, failure_threshold=spec.breaker_threshold
-            )
-            if (
-                self._metrics is not None
-                and new_brk is BreakerState.OPEN
-                and prev_brk is not BreakerState.OPEN
-            ):
-                self._metrics.record_breaker_trip(call.tool)
-            # A subsequent failed call invalidates prior dependency completion.
-            self._completed_tools.discard(call.tool)
 
-        if self._metrics is not None:
-            self._metrics.record_tool_call(
-                tool=call.tool,
-                outcome=("cached" if cache_hit else "ok") if outcome.ok else "error",
+            should_taint = spec.is_untrusted or (
+                self._taint_all_reads and spec.side_effect is SideEffect.READ
             )
+            if should_taint:
+                self.mark_tainted(call.tool)
+
+            scanned_payload = outcome.output if outcome.ok else outcome.error_detail
+            is_read = spec.side_effect is SideEffect.READ
+            signals = detect_injection_signals(scanned_payload, include_sql=is_read)
+            if is_read and outcome.ok:
+                signals.extend(
+                    detect_json_structure_drift(
+                        call.tool, outcome.output, self._observed_read_schemas
+                    )
+                )
+            if signals:
+                self._heuristic_signals.extend(signals)
+                if is_read and self._heuristic_taint:
+                    self.mark_tainted(f"{call.tool}:heuristic")
+                self._emit_guard_verdict(
+                    step=step,
+                    guard="taint.scanner",
+                    call_id=call.call_id,
+                    verdict=Verdict(
+                        kind=VerdictKind.ALLOW,
+                        message=f"heuristic_signals={','.join(signals)}",
+                    ),
+                    tool=call.tool,
+                )
+
+            if outcome.ok:
+                self._breaker.record_success(call.tool)
+                self._completed_tools.add(call.tool)
+                if (
+                    not cache_hit
+                    and self._cache is not None
+                    and cacheable
+                    and cache_key is not None
+                ):
+                    from harness.cache import CacheEntry
+
+                    now_ms = self._cache_clock_ms()
+                    expires_at_ms = (
+                        now_ms + cache_ttl_seconds * 1000
+                        if cache_ttl_seconds is not None
+                        else None
+                    )
+                    await self._cache.set(
+                        CacheEntry(
+                            cache_key=cache_key,
+                            tool_name=spec.name,
+                            tool_version=spec.version,
+                            side_effect=spec.side_effect,
+                            output=outcome.output,
+                            created_at_ms=now_ms,
+                            expires_at_ms=expires_at_ms,
+                        )
+                    )
+                if spec.state_updater is not None:
+                    try:
+                        spec.state_updater(call, outcome.output, self.state)
+                    except Exception as exc:  # noqa: BLE001 - user hook boundary
+                        self._completed_tools.discard(call.tool)
+                        outcome = ToolOutcome(
+                            ok=False,
+                            error=ReasonCode.TOOL_ERROR,
+                            error_detail=f"State updater raised {type(exc).__name__}: {exc}",
+                        )
+            else:
+                prev_brk = self._breaker.state_of(call.tool)
+                new_brk = self._breaker.record_failure(
+                    call.tool, failure_threshold=spec.breaker_threshold
+                )
+                if (
+                    self._metrics is not None
+                    and new_brk is BreakerState.OPEN
+                    and prev_brk is not BreakerState.OPEN
+                ):
+                    self._metrics.record_breaker_trip(call.tool)
+                # A subsequent failed call invalidates prior dependency completion.
+                self._completed_tools.discard(call.tool)
+
+            tool_span.set_attributes(cache_hit=cache_hit, ok=outcome.ok)
+            if not outcome.ok:
+                tool_span.set_status("ERROR", outcome.error_detail or "tool_error")
+
+            if self._metrics is not None:
+                self._metrics.record_tool_call(
+                    tool=call.tool,
+                    outcome=("cached" if cache_hit else "ok") if outcome.ok else "error",
+                    duration_ms=latency_ms,
+                    error_type=(
+                        outcome.error.value
+                        if not outcome.ok and outcome.error is not None
+                        else None
+                    ),
+                )
 
         after_state = self.state.snapshot()
         diff = state_diff(before_state, after_state)
@@ -1394,6 +1808,19 @@ class Session:
             state_hash_after=after_hash,
             is_tainted=self._is_tainted,
         )
+        if self._plugin_registry is not None:
+            from harness.plugins.base import LifecycleHook
+
+            await self._plugin_registry.emit_hook(
+                LifecycleHook.TOOL_EXECUTED,
+                {
+                    "run_id": self.run_id,
+                    "tool": call.tool,
+                    "ok": outcome.ok,
+                    "cached": cache_hit,
+                    "latency_ms": latency_ms,
+                },
+            )
 
         if self._pending_budget_halt is not None and self._status is RunStatus.RUNNING:
             bh_reason, bh_msg = self._pending_budget_halt
@@ -1566,6 +1993,14 @@ class Session:
                 ReasonCode.BUDGET_WALL_TIME,
                 f"Wall-time budget exhausted ({int(elapsed)}ms/{self.budgets.max_wall_time_ms}ms)",
             )
+        if (
+            self.budgets.cost_budget_usd is not None
+            and self._cost_usd >= float(self.budgets.cost_budget_usd)
+        ):
+            return Verdict.reject(
+                ReasonCode.BUDGET_TOKENS,
+                f"Cost budget exhausted (${self._cost_usd:.4f}/${self.budgets.cost_budget_usd:.4f})",
+            )
         return None
 
     def _handle_repair(
@@ -1594,6 +2029,20 @@ class Session:
             )
         self._repairs += 1
         return violation
+
+    def trace_span(
+        self,
+        span_name: str,
+        *,
+        attributes: dict[str, Any] | None = None,
+    ) -> TraceSpanContext:
+        """Async context manager capturing span latency, outcome, and structured attributes."""
+        return TraceSpanContext(
+            span_name,
+            attributes=attributes,
+            session=self,
+            monotonic=self._monotonic,
+        )
 
     def checkpoint(
         self, status: RunStatus, reason: ReasonCode | None = None
@@ -1640,6 +2089,18 @@ class Session:
         )
         if self._metrics is not None:
             self._metrics.record_session_duration(self._elapsed_ms())
+        if self._otel_span is not None:
+            self._otel_span.set_attributes(
+                status=status.value,
+                reason=reason.value,
+                steps=self._steps,
+                total_tokens=self._total_tokens,
+            )
+            self._otel_span.set_status(
+                "ERROR" if status in {RunStatus.BUDGET_EXCEEDED, RunStatus.ABORTED} else "OK",
+                message,
+            )
+            self._otel_span.end()
         self._run_close_hooks()
         return halt
 
@@ -1654,6 +2115,49 @@ class Session:
         for hook in hooks:
             hook()
         self._incident_logger.close()
+        if getattr(self, "_otel_span", None) is not None:
+            assert self._otel_span is not None
+            self._otel_span.end()
+        if getattr(self, "_baggage_ctx", None) is not None:
+            assert self._baggage_ctx is not None
+            with contextlib.suppress(Exception):
+                self._baggage_ctx.__exit__(None, None, None)
+            self._baggage_ctx = None
+
+    def _active_guard_plugins(self) -> list[GuardPlugin]:
+        if self._guard_plugins is not None:
+            return list(self._guard_plugins)
+        if self._plugin_registry is not None:
+            from harness.plugins.base import PluginType
+            from harness.plugins.guards import GuardPlugin as _GP
+
+            return [
+                p
+                for p in self._plugin_registry.list(PluginType.GUARD, enabled_only=True)
+                if isinstance(p, _GP)
+            ]
+        return []
+
+    async def _notify_guard_triggered(
+        self,
+        guard_name: str,
+        call: ToolCall,
+        reason: ReasonCode,
+        message: str,
+    ) -> None:
+        if self._plugin_registry is not None:
+            from harness.plugins.base import LifecycleHook
+
+            await self._plugin_registry.emit_hook(
+                LifecycleHook.GUARD_TRIGGERED,
+                {
+                    "run_id": self.run_id,
+                    "guard": guard_name,
+                    "tool": call.tool,
+                    "reason": reason.value,
+                    "message": message,
+                },
+            )
 
     def _emit_finish_event(self, final_output: Any = None) -> RunFinished:
         if self._status is not RunStatus.RUNNING:
@@ -1663,6 +2167,13 @@ class Session:
         self._status = RunStatus.DONE
         if self._metrics is not None:
             self._metrics.record_session_duration(self._elapsed_ms())
+        if self._otel_span is not None:
+            self._otel_span.set_attributes(
+                status=RunStatus.DONE.value,
+                steps=self._steps,
+                total_tokens=self._total_tokens,
+            )
+            self._otel_span.end()
         return self._tracer.emit(
             RunFinished,
             status=RunStatus.DONE,
@@ -1675,7 +2186,15 @@ class Session:
     def finish(self, final_output: Any = None) -> RunFinished:
         """Complete a running session normally and emit RunFinished with conversational checkpoint."""
         try:
-            return self._emit_finish_event(final_output)
+            ev = self._emit_finish_event(final_output)
+            if self._plugin_registry is not None:
+                from harness.plugins.base import LifecycleHook
+
+                self._plugin_registry.emit_hook_sync(
+                    LifecycleHook.RUN_COMPLETED,
+                    {"run_id": self.run_id, "status": RunStatus.DONE.value, "steps": self._steps},
+                )
+            return ev
         finally:
             self._run_close_hooks()
             if self._owns_sink:
@@ -1684,7 +2203,15 @@ class Session:
     async def afinish(self, final_output: Any = None) -> RunFinished:
         """Async variant of `finish()` draining background trace sinks off the event loop."""
         try:
-            return self._emit_finish_event(final_output)
+            ev = self._emit_finish_event(final_output)
+            if self._plugin_registry is not None:
+                from harness.plugins.base import LifecycleHook
+
+                await self._plugin_registry.emit_hook(
+                    LifecycleHook.RUN_COMPLETED,
+                    {"run_id": self.run_id, "status": RunStatus.DONE.value, "steps": self._steps},
+                )
+            return ev
         finally:
             self._run_close_hooks()
             if self._owns_sink:
@@ -1696,6 +2223,13 @@ class Session:
 
     def __enter__(self) -> Self:
         self._session_token = set_active_session(self)
+        if self._plugin_registry is not None:
+            from harness.plugins.base import LifecycleHook
+
+            self._plugin_registry.emit_hook_sync(
+                LifecycleHook.SESSION_STARTED,
+                {"run_id": self.run_id, "task": self.task},
+            )
         return self
 
     def __exit__(
@@ -1715,7 +2249,15 @@ class Session:
                 self._tracer.close()
 
     async def __aenter__(self) -> Self:
-        return self.__enter__()
+        self._session_token = set_active_session(self)
+        if self._plugin_registry is not None:
+            from harness.plugins.base import LifecycleHook
+
+            await self._plugin_registry.emit_hook(
+                LifecycleHook.SESSION_STARTED,
+                {"run_id": self.run_id, "task": self.task},
+            )
+        return self
 
     async def __aexit__(
         self,
@@ -1753,10 +2295,41 @@ class Harness:
         metrics: HarnessMetrics | None = None,
         settings: Settings | None = None,
         trace_dlq: TraceDeadLetterQueue | Path | str | None = None,
+        plugin_registry: PluginRegistry | None = None,
+        plugin_manager: PluginManager | None = None,
+        executor_plugin: ToolExecutorPlugin | None = None,
+        tool_executors: dict[str, ToolExecutorPlugin] | None = None,
+        guard_plugins: Sequence[GuardPlugin] | None = None,
+        memory_plugin: MemoryPlugin | None = None,
+        trace_flush_interval_ms: float | None = None,
     ) -> None:
         if cache is not None and cache_url is not None:
             raise ValueError("Pass either 'cache' or 'cache_url', not both")
         self.settings = settings
+        self.plugin_registry = plugin_registry or (
+            plugin_manager.registry if plugin_manager is not None else None
+        )
+        self.plugin_manager = plugin_manager
+        self.trace_flush_interval_ms = trace_flush_interval_ms
+        if (
+            plugin_manager is not None
+            and plugin_manager.trace_multiplexer is not None
+        ):
+            if metrics is not None:
+                plugin_manager.trace_multiplexer._metrics = metrics
+            if trace_flush_interval_ms is not None:
+                plugin_manager.trace_multiplexer.set_flush_interval(trace_flush_interval_ms)
+        self.recorded_spans: list[TraceSpanCompleted] = []
+        self.executor_plugin = executor_plugin or (
+            plugin_manager.tool_executor if plugin_manager is not None else None
+        )
+        self.tool_executors: dict[str, ToolExecutorPlugin] = dict(tool_executors or {})
+        self.guard_plugins: list[GuardPlugin] | None = (
+            list(guard_plugins) if guard_plugins is not None else None
+        )
+        self.memory_plugin = memory_plugin or (
+            plugin_manager.memory_plugin if plugin_manager is not None else None
+        )
         self.registry = registry or ToolRegistry()
         self.default_budgets = budgets
         resolved_trace_dir = trace_dir if trace_dir is not None else (settings.trace_dir if settings is not None else None)
@@ -1882,9 +2455,31 @@ class Harness:
             raise_on_repair=raise_on_repair,
         )
 
+    def trace_span(
+        self,
+        span_name: str,
+        *,
+        attributes: dict[str, Any] | None = None,
+        session: Session | None = None,
+    ) -> TraceSpanContext:
+        """Async context manager bracketing async operations with latency & outcome capture."""
+        return TraceSpanContext(
+            span_name,
+            attributes=attributes,
+            session=session,
+            harness=self,
+        )
+
     def session(self, **kwargs: Any) -> Session:
         opts = dict(kwargs)
         async_trace = bool(opts.pop("async_trace", False))
+        flush_override = opts.pop("trace_flush_interval_ms", self.trace_flush_interval_ms)
+        if (
+            flush_override is not None
+            and self.plugin_manager is not None
+            and self.plugin_manager.trace_multiplexer is not None
+        ):
+            self.plugin_manager.trace_multiplexer.set_flush_interval(float(flush_override))
         if opts.get("budgets") is None and self.default_budgets is not None:
             opts["budgets"] = self.default_budgets
         if opts.get("cache") is None and self.cache is not None:
@@ -1893,6 +2488,24 @@ class Harness:
             opts["default_read_ttl_seconds"] = self.default_read_ttl_seconds
         if opts.get("metrics") is None and self.metrics is not None:
             opts["metrics"] = self.metrics
+        if opts.get("plugin_registry") is None and self.plugin_registry is not None:
+            opts["plugin_registry"] = self.plugin_registry
+        if opts.get("executor_plugin") is None and self.executor_plugin is not None:
+            opts["executor_plugin"] = self.executor_plugin
+        if opts.get("tool_executors") is None and self.tool_executors:
+            opts["tool_executors"] = dict(self.tool_executors)
+        if opts.get("guard_plugins") is None and self.guard_plugins is not None:
+            opts["guard_plugins"] = list(self.guard_plugins)
+        if opts.get("memory_plugin") is None and self.memory_plugin is not None:
+            opts["memory_plugin"] = self.memory_plugin
+        if (
+            opts.get("sink") is None
+            and self.trace_dir is None
+            and self.plugin_manager is not None
+            and self.plugin_manager.trace_multiplexer is not None
+        ):
+            opts["sink"] = self.plugin_manager.trace_multiplexer.as_trace_sink()
+            opts["_owns_sink"] = True
         if opts.get("sink") is None and self.trace_dir is not None:
             run_id = opts.get("run_id") or f"run_{uuid.uuid4().hex[:12]}"
             opts["run_id"] = run_id
@@ -1917,6 +2530,52 @@ class Harness:
 
     def from_checkpoint(self, checkpoint: dict[str, Any] | str | Checkpoint, **kwargs: Any) -> Session:
         return self.resume(checkpoint, **kwargs)
+
+    @classmethod
+    def from_config(
+        cls,
+        path: str | Path,
+        *,
+        registry: ToolRegistry | None = None,
+        budgets: Budgets | None = None,
+        trace_dir: str | Path | None = None,
+        strict_env: bool = False,
+    ) -> Harness:
+        """Build and initialize a `Harness` cleanly from a declarative plugin YAML file."""
+        from harness.plugins.config import PluginManager
+
+        manager = PluginManager.from_yaml(path, strict_env=strict_env)
+        _run_coro_sync(manager.start)
+        return cls(
+            registry=registry,
+            budgets=budgets,
+            trace_dir=trace_dir,
+            cache=manager.cache_primary,
+            plugin_manager=manager,
+        )
+
+    @classmethod
+    async def afrom_config(
+        cls,
+        path: str | Path,
+        *,
+        registry: ToolRegistry | None = None,
+        budgets: Budgets | None = None,
+        trace_dir: str | Path | None = None,
+        strict_env: bool = False,
+    ) -> Harness:
+        """Async variant of `Harness.from_config(...)` for use inside an active event loop."""
+        from harness.plugins.config import PluginManager
+
+        manager = PluginManager.from_yaml(path, strict_env=strict_env)
+        await manager.start()
+        return cls(
+            registry=registry,
+            budgets=budgets,
+            trace_dir=trace_dir,
+            cache=manager.cache_primary,
+            plugin_manager=manager,
+        )
 
     def continue_turn(
         self, checkpoint: dict[str, Any] | str | Checkpoint, *, task: str, **kwargs: Any

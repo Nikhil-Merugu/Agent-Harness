@@ -20,7 +20,7 @@ import anyio
 from pydantic import BaseModel, ValidationError
 
 from harness.core.models import _validate_identifier
-from harness.trace.events import Event, _Base, event_adapter
+from harness.trace.events import Event, ToolFinished, _Base, event_adapter
 
 E = TypeVar("E", bound=_Base)
 
@@ -71,7 +71,7 @@ def _safe_json_line(event: Event) -> str:
         return event.model_dump_json()
     except (ValueError, TypeError):
         updates: dict[str, Any] = {}
-        if hasattr(event, "outcome") and getattr(event.outcome, "output", None) is not None:
+        if isinstance(event, ToolFinished) and event.outcome.output is not None:
             updates["outcome"] = event.outcome.model_copy(
                 update={"output": _sanitize_trace_value(event.outcome.output)}
             )

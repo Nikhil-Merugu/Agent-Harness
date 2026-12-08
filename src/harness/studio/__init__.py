@@ -14,6 +14,7 @@ from harness.studio.health import (
     register_health_routes,
 )
 from harness.studio.observability import (
+    COMPONENT_METERS,
     HarnessMetrics,
     OpenTelemetryConfig,
     OpenTelemetryStatus,
@@ -38,6 +39,7 @@ from harness.studio.server import (
 )
 
 __all__ = [
+    "COMPONENT_METERS",
     "AgentCreateRequest",
     "FixtureExportRequest",
     "FrontendServer",

@@ -157,6 +157,20 @@ class AgentSpawned(_Base):
     allocated_budgets: Budgets
 
 
+class TraceSpanCompleted(_Base):
+    """Records duration, outcome, and attributes of an `async with trace_span(...)` block."""
+
+    type: Literal["trace_span"] = "trace_span"
+    step: NonNegativeInt = 0
+    span_name: str
+    outcome: Literal["ok", "error"] = "ok"
+    latency_ms: NonNegativeFloat = 0.0
+    attributes: dict[str, Any] = Field(default_factory=dict)
+    error: str | None = None
+
+    _check_attributes = field_validator("attributes")(_validate_json_dict)
+
+
 Event = Annotated[
     RunStarted
     | ModelProposed
@@ -165,6 +179,7 @@ Event = Annotated[
     | ToolFinished
     | MemoryRetrieved
     | AgentSpawned
+    | TraceSpanCompleted
     | RunFinished,
     Field(discriminator="type"),
 ]

@@ -186,6 +186,7 @@ class Budgets(Frozen):
     max_wall_time_ms: NonNegativeInt = 60_000
     max_tool_calls: NonNegativeInt = 20
     max_repairs: NonNegativeInt = 2
+    cost_budget_usd: NonNegativeFloat | None = None
     # tool name -> max calls per run (simple, deterministic rate limit)
     per_tool_max_calls: dict[Identifier, NonNegativeInt] = Field(default_factory=dict)
 

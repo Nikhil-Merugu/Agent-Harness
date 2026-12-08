@@ -143,7 +143,7 @@ pip install "agent-harness[mcp]"            # Official MCP SDK client bridge
 pip install "agent-harness[mcp-data]"       # Guarded SQL/DuckDB & Sandboxed FS MCP servers
 pip install "agent-harness[mem0]"           # Local Mem0 + embedded Qdrant persistent memory
 pip install "agent-harness[studio]"         # FastAPI + Uvicorn control plane (`harness ui`)
-pip install "agent-harness[observability]"  # OpenTelemetry tracing (FastAPI, Redis, OTLP)
+pip install "agent-harness[observability]"  # OpenTelemetry tracing (FastAPI, Redis, OTLP/Jaeger/Datadog/Honeycomb)
 pip install "agent-harness[deploy]"         # pydantic-settings, SQLAlchemy asyncpg, Redis, Qdrant
 pip install "agent-harness[eval-live]"      # OpenAI / Anthropic cassette recorder
 pip install "agent-harness[all]"            # Everything above
@@ -245,6 +245,13 @@ Harness Frontend listening on http://127.0.0.1:3000 -> backend http://127.0.0.1:
 #    - View live budget gauges & SessionState JSON diffs, Fork & Replay from Step N,
 #      or click "Save as Eval Fixture" to export the thread to evals/fixtures/ for `harness eval`.
 ```
+
+---
+
+### Extensible v3.0 Plugin Architecture & Declarative YAML Config
+
+- **Pluggable Layers (`harness.plugins`):** Dependency-ordered `PluginRegistry` with sync/async lifecycle hooks (`session_started`, `guard_triggered`, `tool_executed`, `run_completed`), pluggable executors (`thread_pool`, `process_pool`, `distributed`, `lambda`, `container`), priority-ordered guards (`data_policy`, `cost_guard`, `rate_limit`, `semantic_similarity`, `llm_classifier`), 7 memory backends (`local_mem0`, `cloud_mem0`, `chroma`, `pgvector`, `pinecone`, `weaviate`, `redis_vector`), and `MultiplexTraceWriter` (`jsonl`, `s3`, `datadog`, `cloudflare_logpush`, `loki`, `kafka`, `webhook`).
+- **Declarative YAML + Hot-Reload:** Validate via `harness config validate harness.plugins.yaml [--strict-env]` and load with `Harness.from_config("harness.plugins.yaml")` (with `${ENV_VAR}` expansion and `PluginManager.hot_reload()`).
 
 ---
 

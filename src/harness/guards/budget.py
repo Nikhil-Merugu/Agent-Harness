@@ -32,6 +32,11 @@ class BudgetGuard:
                 ReasonCode.BUDGET_WALL_TIME,
                 f"Wall-time budget exhausted ({int(ctx.elapsed_ms)}ms/{budgets.max_wall_time_ms}ms)",
             )
+        if budgets.cost_budget_usd is not None and ctx.cost_usd >= budgets.cost_budget_usd:
+            return Verdict.reject(
+                ReasonCode.BUDGET_TOKENS,
+                f"Cost budget exhausted (${ctx.cost_usd:.4f}/${budgets.cost_budget_usd:.4f})",
+            )
 
         tool_name = ctx.call.tool
         caps = [

@@ -28,6 +28,7 @@ from harness.providers.vault import (
     mask_secret,
     payload_contains_secrets,
 )
+from harness.telemetry import inject_w3c_headers, start_span
 
 
 class ChatMessage(Frozen):
@@ -461,10 +462,12 @@ class ProviderRegistry:
         breaker_cooldown_ms: int = 30_000,
         fallback_providers: Sequence[ProviderName | str] = (),
         audit_path: str | Path | None = None,
+        metrics: Any | None = None,
         clock_ms: Callable[[], int] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self.vault = vault or CredentialVault()
+        self._metrics = metrics
         self._http: HttpJsonClient = http_client or default_http_json_client()
         self._refresher = refresher
         self._rate_limits: dict[ProviderName, ProviderRateLimit] = {
@@ -646,6 +649,7 @@ class ProviderRegistry:
                 "anthropic-version": "2023-06-01",
                 **cfg.extra_headers,
             }
+            inject_w3c_headers(headers)
             payload = _format_anthropic_payload(
                 messages,
                 model=resolved_model,
@@ -664,6 +668,7 @@ class ProviderRegistry:
         api_key = cfg.api_key.get_secret_value() if cfg.api_key is not None else "ollama"
         url = f"{base_url}/chat/completions"
         headers = {"Authorization": f"Bearer {api_key}", **cfg.extra_headers}
+        inject_w3c_headers(headers)
         payload = {
             "model": resolved_model,
             "messages": _format_openai_messages(messages),
@@ -709,73 +714,106 @@ class ProviderRegistry:
         for idx, prov in enumerate(candidates):
             use_model = model if idx == 0 else None
             t0 = self._monotonic()
-            try:
-                cfg = await self._prepare_candidate(prov, actor=actor, run_id=run_id)
-            except (ProviderCircuitOpenError, ProviderRateLimitError, RuntimeError) as exc:
-                last_exc = exc
-                continue
+            span_attrs: dict[str, Any] = {"provider": prov.value, "actor": actor}
+            if run_id is not None:
+                span_attrs["run_id"] = run_id
+            with start_span(
+                f"provider.{prov.value}",
+                component="providers",
+                kind="client",
+                attributes=span_attrs,
+            ) as span:
+                try:
+                    cfg = await self._prepare_candidate(prov, actor=actor, run_id=run_id)
+                except (ProviderCircuitOpenError, ProviderRateLimitError, RuntimeError) as exc:
+                    last_exc = exc
+                    span.set_status("ERROR", str(exc))
+                    continue
 
-            resolved_model = cfg.resolved_model(use_model)
-            try:
-                resp = await self._chat_single(
-                    cfg,
-                    messages,
-                    model=use_model,
-                    tools=tools,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    timeout_s=timeout_s,
-                )
-            except Exception as exc:  # noqa: BLE001
-                last_exc = exc
-                self._breaker.record_failure(prov.value)
-                dt_ms = (self._monotonic() - t0) * 1000.0
-                await self.audit.arecord(
-                    ProviderAuditEntry(
-                        ts_ms=self._clock_ms(),
-                        event="error",
-                        provider=prov.value,
-                        model=resolved_model,
-                        actor=actor,
-                        run_id=run_id,
-                        ok=False,
-                        latency_ms=round(dt_ms, 3),
-                        error=str(exc),
+                resolved_model = cfg.resolved_model(use_model)
+                span.set_attributes(model=resolved_model)
+                try:
+                    resp = await self._chat_single(
+                        cfg,
+                        messages,
+                        model=use_model,
+                        tools=tools,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        timeout_s=timeout_s,
                     )
-                )
-                continue
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = exc
+                    span.set_status("ERROR", str(exc))
+                    self._breaker.record_failure(prov.value)
+                    if self._metrics is not None:
+                        self._metrics.record_model_usage(
+                            provider=prov.value,
+                            model=resolved_model,
+                            run_id=run_id,
+                            outcome="error",
+                        )
+                    dt_ms = (self._monotonic() - t0) * 1000.0
+                    await self.audit.arecord(
+                        ProviderAuditEntry(
+                            ts_ms=self._clock_ms(),
+                            event="error",
+                            provider=prov.value,
+                            model=resolved_model,
+                            actor=actor,
+                            run_id=run_id,
+                            ok=False,
+                            latency_ms=round(dt_ms, 3),
+                            error=str(exc),
+                        )
+                    )
+                    continue
 
-            self._breaker.record_success(prov.value)
-            dt_ms = (self._monotonic() - t0) * 1000.0
-            if prov is not primary:
+                self._breaker.record_success(prov.value)
+                span.set_attributes(
+                    model=resp.model,
+                    input_tokens=resp.usage.input_tokens,
+                    output_tokens=resp.usage.output_tokens,
+                )
+                if self._metrics is not None:
+                    self._metrics.record_model_usage(
+                        provider=prov.value,
+                        model=resp.model,
+                        input_tokens=resp.usage.input_tokens,
+                        output_tokens=resp.usage.output_tokens,
+                        run_id=run_id,
+                        outcome="ok",
+                    )
+                dt_ms = (self._monotonic() - t0) * 1000.0
+                if prov is not primary:
+                    await self.audit.arecord(
+                        ProviderAuditEntry(
+                            ts_ms=self._clock_ms(),
+                            event="failover",
+                            provider=prov.value,
+                            model=resp.model,
+                            actor=actor,
+                            run_id=run_id,
+                            ok=True,
+                            latency_ms=round(dt_ms, 3),
+                            fallback_from=primary.value,
+                        )
+                    )
                 await self.audit.arecord(
                     ProviderAuditEntry(
                         ts_ms=self._clock_ms(),
-                        event="failover",
+                        event="chat",
                         provider=prov.value,
                         model=resp.model,
                         actor=actor,
                         run_id=run_id,
                         ok=True,
                         latency_ms=round(dt_ms, 3),
-                        fallback_from=primary.value,
+                        input_tokens=resp.usage.input_tokens,
+                        output_tokens=resp.usage.output_tokens,
                     )
                 )
-            await self.audit.arecord(
-                ProviderAuditEntry(
-                    ts_ms=self._clock_ms(),
-                    event="chat",
-                    provider=prov.value,
-                    model=resp.model,
-                    actor=actor,
-                    run_id=run_id,
-                    ok=True,
-                    latency_ms=round(dt_ms, 3),
-                    input_tokens=resp.usage.input_tokens,
-                    output_tokens=resp.usage.output_tokens,
-                )
-            )
-            return resp
+                return resp
 
         assert last_exc is not None
         raise last_exc
@@ -823,136 +861,166 @@ class ProviderRegistry:
         for idx, prov in enumerate(candidates):
             use_model = model if idx == 0 else None
             t0 = self._monotonic()
-            try:
-                cfg = await self._prepare_candidate(prov, actor=actor, run_id=run_id)
-            except (ProviderCircuitOpenError, ProviderRateLimitError, RuntimeError) as exc:
-                last_exc = exc
-                continue
+            span_attrs: dict[str, Any] = {"provider": prov.value, "actor": actor}
+            if run_id is not None:
+                span_attrs["run_id"] = run_id
+            with start_span(
+                f"provider.{prov.value}.stream",
+                component="providers",
+                kind="client",
+                attributes=span_attrs,
+            ) as span:
+                try:
+                    cfg = await self._prepare_candidate(prov, actor=actor, run_id=run_id)
+                except (ProviderCircuitOpenError, ProviderRateLimitError, RuntimeError) as exc:
+                    last_exc = exc
+                    span.set_status("ERROR", str(exc))
+                    continue
 
-            resolved_model = cfg.resolved_model(use_model)
-            base_url = cfg.resolved_base_url()
-            emitted_any = False
+                resolved_model = cfg.resolved_model(use_model)
+                span.set_attributes(model=resolved_model)
+                base_url = cfg.resolved_base_url()
+                emitted_any = False
 
-            try:
-                if cfg.provider is ProviderName.ANTHROPIC:
-                    if cfg.api_key is None:
-                        raise RuntimeError("Missing BYOK API key for Anthropic")
-                    url = f"{base_url}/messages"
-                    headers = {
-                        "x-api-key": cfg.api_key.get_secret_value(),
-                        "anthropic-version": "2023-06-01",
-                        **cfg.extra_headers,
-                    }
-                    payload = _format_anthropic_payload(
-                        messages,
-                        model=resolved_model,
-                        tools=tools,
-                        temperature=temperature,
-                        max_tokens=max_tokens,
+                try:
+                    if cfg.provider is ProviderName.ANTHROPIC:
+                        if cfg.api_key is None:
+                            raise RuntimeError("Missing BYOK API key for Anthropic")
+                        url = f"{base_url}/messages"
+                        headers = {
+                            "x-api-key": cfg.api_key.get_secret_value(),
+                            "anthropic-version": "2023-06-01",
+                            **cfg.extra_headers,
+                        }
+                        inject_w3c_headers(headers)
+                        payload = _format_anthropic_payload(
+                            messages,
+                            model=resolved_model,
+                            tools=tools,
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                        )
+                        payload["stream"] = True
+                        async for ev in post_stream(
+                            url, headers=headers, payload=payload, timeout_s=timeout_s
+                        ):
+                            if ev.get("type") == "content_block_delta":
+                                delta_obj = ev.get("delta") or {}
+                                dtype = delta_obj.get("type")
+                                if dtype == "thinking_delta" and delta_obj.get("thinking"):
+                                    emitted_any = True
+                                    yield StreamChunk(
+                                        kind="reasoning_delta",
+                                        delta=str(delta_obj["thinking"]),
+                                        model=resolved_model,
+                                    )
+                                elif dtype == "text_delta" and delta_obj.get("text"):
+                                    emitted_any = True
+                                    yield StreamChunk(
+                                        kind="token_delta",
+                                        delta=str(delta_obj["text"]),
+                                        model=resolved_model,
+                                    )
+                    else:
+                        if cfg.provider is not ProviderName.OLLAMA and cfg.api_key is None:
+                            raise RuntimeError(f"Missing BYOK API key for {cfg.provider.value}")
+                        api_key = (
+                            cfg.api_key.get_secret_value() if cfg.api_key is not None else "ollama"
+                        )
+                        url = f"{base_url}/chat/completions"
+                        headers = {"Authorization": f"Bearer {api_key}", **cfg.extra_headers}
+                        inject_w3c_headers(headers)
+                        payload = {
+                            "model": resolved_model,
+                            "messages": _format_openai_messages(messages),
+                            "temperature": temperature,
+                            "max_tokens": max_tokens,
+                            "stream": True,
+                        }
+                        async for ev in post_stream(
+                            url, headers=headers, payload=payload, timeout_s=timeout_s
+                        ):
+                            choices = ev.get("choices") or []
+                            if not choices:
+                                continue
+                            delta_obj = choices[0].get("delta") or {}
+                            rc = delta_obj.get("reasoning_content") or delta_obj.get("reasoning")
+                            if rc:
+                                emitted_any = True
+                                yield StreamChunk(
+                                    kind="reasoning_delta", delta=str(rc), model=resolved_model
+                                )
+                            content = delta_obj.get("content")
+                            if content:
+                                emitted_any = True
+                                yield StreamChunk(
+                                    kind="token_delta", delta=str(content), model=resolved_model
+                                )
+                except Exception as exc:
+                    last_exc = exc
+                    span.set_status("ERROR", str(exc))
+                    self._breaker.record_failure(prov.value)
+                    if self._metrics is not None:
+                        self._metrics.record_model_usage(
+                            provider=prov.value,
+                            model=resolved_model,
+                            run_id=run_id,
+                            outcome="error",
+                        )
+                    dt_ms = (self._monotonic() - t0) * 1000.0
+                    await self.audit.arecord(
+                        ProviderAuditEntry(
+                            ts_ms=self._clock_ms(),
+                            event="error",
+                            provider=prov.value,
+                            model=resolved_model,
+                            actor=actor,
+                            run_id=run_id,
+                            ok=False,
+                            latency_ms=round(dt_ms, 3),
+                            error=str(exc),
+                        )
                     )
-                    payload["stream"] = True
-                    async for ev in post_stream(
-                        url, headers=headers, payload=payload, timeout_s=timeout_s
-                    ):
-                        if ev.get("type") == "content_block_delta":
-                            delta_obj = ev.get("delta") or {}
-                            dtype = delta_obj.get("type")
-                            if dtype == "thinking_delta" and delta_obj.get("thinking"):
-                                emitted_any = True
-                                yield StreamChunk(
-                                    kind="reasoning_delta",
-                                    delta=str(delta_obj["thinking"]),
-                                    model=resolved_model,
-                                )
-                            elif dtype == "text_delta" and delta_obj.get("text"):
-                                emitted_any = True
-                                yield StreamChunk(
-                                    kind="token_delta",
-                                    delta=str(delta_obj["text"]),
-                                    model=resolved_model,
-                                )
-                else:
-                    if cfg.provider is not ProviderName.OLLAMA and cfg.api_key is None:
-                        raise RuntimeError(f"Missing BYOK API key for {cfg.provider.value}")
-                    api_key = cfg.api_key.get_secret_value() if cfg.api_key is not None else "ollama"
-                    url = f"{base_url}/chat/completions"
-                    headers = {"Authorization": f"Bearer {api_key}", **cfg.extra_headers}
-                    payload = {
-                        "model": resolved_model,
-                        "messages": _format_openai_messages(messages),
-                        "temperature": temperature,
-                        "max_tokens": max_tokens,
-                        "stream": True,
-                    }
-                    async for ev in post_stream(
-                        url, headers=headers, payload=payload, timeout_s=timeout_s
-                    ):
-                        choices = ev.get("choices") or []
-                        if not choices:
-                            continue
-                        delta_obj = choices[0].get("delta") or {}
-                        rc = delta_obj.get("reasoning_content") or delta_obj.get("reasoning")
-                        if rc:
-                            emitted_any = True
-                            yield StreamChunk(
-                                kind="reasoning_delta", delta=str(rc), model=resolved_model
-                            )
-                        content = delta_obj.get("content")
-                        if content:
-                            emitted_any = True
-                            yield StreamChunk(
-                                kind="token_delta", delta=str(content), model=resolved_model
-                            )
-            except Exception as exc:
-                last_exc = exc
-                self._breaker.record_failure(prov.value)
-                dt_ms = (self._monotonic() - t0) * 1000.0
-                await self.audit.arecord(
-                    ProviderAuditEntry(
-                        ts_ms=self._clock_ms(),
-                        event="error",
+                    if emitted_any:
+                        raise
+                    continue
+
+                self._breaker.record_success(prov.value)
+                if self._metrics is not None:
+                    self._metrics.record_model_usage(
                         provider=prov.value,
                         model=resolved_model,
-                        actor=actor,
                         run_id=run_id,
-                        ok=False,
-                        latency_ms=round(dt_ms, 3),
-                        error=str(exc),
+                        outcome="ok",
                     )
-                )
-                if emitted_any:
-                    raise
-                continue
-
-            self._breaker.record_success(prov.value)
-            dt_ms = (self._monotonic() - t0) * 1000.0
-            if prov is not primary:
+                dt_ms = (self._monotonic() - t0) * 1000.0
+                if prov is not primary:
+                    await self.audit.arecord(
+                        ProviderAuditEntry(
+                            ts_ms=self._clock_ms(),
+                            event="failover",
+                            provider=prov.value,
+                            model=resolved_model,
+                            actor=actor,
+                            run_id=run_id,
+                            ok=True,
+                            latency_ms=round(dt_ms, 3),
+                            fallback_from=primary.value,
+                        )
+                    )
                 await self.audit.arecord(
                     ProviderAuditEntry(
                         ts_ms=self._clock_ms(),
-                        event="failover",
+                        event="stream_chat",
                         provider=prov.value,
                         model=resolved_model,
                         actor=actor,
                         run_id=run_id,
                         ok=True,
                         latency_ms=round(dt_ms, 3),
-                        fallback_from=primary.value,
                     )
                 )
-            await self.audit.arecord(
-                ProviderAuditEntry(
-                    ts_ms=self._clock_ms(),
-                    event="stream_chat",
-                    provider=prov.value,
-                    model=resolved_model,
-                    actor=actor,
-                    run_id=run_id,
-                    ok=True,
-                    latency_ms=round(dt_ms, 3),
-                )
-            )
-            return
+                return
 
         if last_exc is not None:
             raise last_exc

@@ -21,6 +21,7 @@ class GuardContext:
     tool_calls: int
     total_tokens: int
     elapsed_ms: float
+    cost_usd: float = 0.0
     per_tool_calls: dict[str, int] = field(default_factory=dict)
     allowed_tools: frozenset[str] | None = None
     denied_tools: frozenset[str] = frozenset()

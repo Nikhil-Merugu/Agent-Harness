@@ -7,6 +7,7 @@ import importlib
 import inspect
 import json
 import operator
+import os
 import sys
 import uuid
 from collections.abc import Callable, Sequence
@@ -33,6 +34,7 @@ from harness.core.models import (
     VerdictKind,
 )
 from harness.core.session import Harness, Session
+from harness.telemetry import extracted_context_scope, inject_w3c_headers
 from harness.tools.registry import ToolRegistry, ToolSpec
 from harness.trace.events import GuardVerdict
 
@@ -141,7 +143,16 @@ class SubprocessMCPUpstream:
 
     async def _ensure_started(self) -> Process:
         if self._proc is None:
-            self._proc = await anyio.open_process(self._command, env=self._env)
+            env = dict(os.environ if self._env is None else self._env)
+            w3c_headers: dict[str, str] = {}
+            inject_w3c_headers(w3c_headers)
+            if "traceparent" in w3c_headers:
+                env["TRACEPARENT"] = w3c_headers["traceparent"]
+            if "tracestate" in w3c_headers:
+                env["TRACESTATE"] = w3c_headers["tracestate"]
+            if "baggage" in w3c_headers:
+                env["BAGGAGE"] = w3c_headers["baggage"]
+            self._proc = await anyio.open_process(self._command, env=env)
         if not self._initialized:
             self._initialized = True
             empty_caps: dict[str, Any] = {}
@@ -187,8 +198,14 @@ class SubprocessMCPUpstream:
     async def _rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         req_id = self._next_id
         self._next_id += 1
+        rpc_params = dict(params)
+        meta_raw = rpc_params.get("_meta")
+        meta = dict(meta_raw) if isinstance(meta_raw, dict) else {}
+        inject_w3c_headers(meta)
+        if meta:
+            rpc_params["_meta"] = meta
         await self._write_message(
-            {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
+            {"jsonrpc": "2.0", "id": req_id, "method": method, "params": rpc_params}
         )
         while True:
             msg = await self._read_line()
@@ -839,77 +856,84 @@ class MCPProxy:
         """Process one JSON-RPC 2.0 MCP message and return a response dict (or None for notifications)."""
         req_id = message.get("id")
         method = message.get("method")
-        params = message.get("params") or {}
+        params_raw = message.get("params")
+        params: dict[str, Any] = params_raw if isinstance(params_raw, dict) else {}
+        meta_raw = params.get("_meta")
+        meta: dict[str, Any] = meta_raw if isinstance(meta_raw, dict) else {}
 
-        if not isinstance(method, str):
-            if req_id is None:
-                return None
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32600, "message": "Invalid JSON-RPC request"},
-            }
-
-        # Notifications do not receive a JSON-RPC response
-        if req_id is None:
-            if method == "notifications/initialized":
-                await self.sync_upstream_tools()
-            return None
-
-        try:
-            if method == "initialize":
-                await self.sync_upstream_tools()
-                requested_ver = (
-                    params.get("protocolVersion")
-                    if isinstance(params, dict) and isinstance(params.get("protocolVersion"), str)
-                    else _DEFAULT_PROTOCOL_VERSION
-                )
+        async def _dispatch_message() -> dict[str, Any] | None:
+            if not isinstance(method, str):
+                if req_id is None:
+                    return None
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "result": {
-                        "protocolVersion": requested_ver,
-                        "capabilities": {"tools": {"listChanged": False}},
-                        "serverInfo": {
-                            "name": "agent-harness-mcp-proxy",
-                            "version": "0.1.0",
-                        },
-                    },
+                    "error": {"code": -32600, "message": "Invalid JSON-RPC request"},
                 }
 
-            if method == "ping":
-                ping_result: dict[str, Any] = {}
-                return {"jsonrpc": "2.0", "id": req_id, "result": ping_result}
+            # Notifications do not receive a JSON-RPC response
+            if req_id is None:
+                if method == "notifications/initialized":
+                    await self.sync_upstream_tools()
+                return None
 
-            if method == "tools/list":
-                res = await self.handle_tools_list(req_id=req_id)
-                return {"jsonrpc": "2.0", "id": req_id, "result": res}
-
-            if method == "tools/call":
-                if not isinstance(params, dict) or not isinstance(params.get("name"), str):
+            try:
+                if method == "initialize":
+                    await self.sync_upstream_tools()
+                    requested_ver = (
+                        params.get("protocolVersion")
+                        if isinstance(params, dict) and isinstance(params.get("protocolVersion"), str)
+                        else _DEFAULT_PROTOCOL_VERSION
+                    )
                     return {
                         "jsonrpc": "2.0",
                         "id": req_id,
-                        "error": {"code": -32602, "message": "tools/call requires params.name"},
+                        "result": {
+                            "protocolVersion": requested_ver,
+                            "capabilities": {"tools": {"listChanged": False}},
+                            "serverInfo": {
+                                "name": "agent-harness-mcp-proxy",
+                                "version": "0.1.0",
+                            },
+                        },
                     }
-                res = await self.handle_tools_call(
-                    params["name"],
-                    params.get("arguments"),
-                    call_id=f"rpc_{req_id}",
-                )
-                return {"jsonrpc": "2.0", "id": req_id, "result": res}
 
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32601, "message": f"Method not found: {method}"},
-            }
-        except Exception as exc:  # noqa: BLE001 - normalize unexpected JSON-RPC handler failures
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32603, "message": str(exc)},
-            }
+                if method == "ping":
+                    ping_result: dict[str, Any] = {}
+                    return {"jsonrpc": "2.0", "id": req_id, "result": ping_result}
+
+                if method == "tools/list":
+                    res = await self.handle_tools_list(req_id=req_id)
+                    return {"jsonrpc": "2.0", "id": req_id, "result": res}
+
+                if method == "tools/call":
+                    if not isinstance(params, dict) or not isinstance(params.get("name"), str):
+                        return {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {"code": -32602, "message": "tools/call requires params.name"},
+                        }
+                    res = await self.handle_tools_call(
+                        params["name"],
+                        params.get("arguments"),
+                        call_id=f"rpc_{req_id}",
+                    )
+                    return {"jsonrpc": "2.0", "id": req_id, "result": res}
+
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": f"Method not found: {method}"},
+                }
+            except Exception as exc:  # noqa: BLE001 - normalize unexpected JSON-RPC handler failures
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32603, "message": str(exc)},
+                }
+
+        with extracted_context_scope(meta):
+            return await _dispatch_message()
 
     async def serve_stdio(
         self,

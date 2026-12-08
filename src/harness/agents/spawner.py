@@ -4,9 +4,9 @@ from __future__ import annotations
 import builtins
 import math
 import re
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field
@@ -32,6 +32,7 @@ from harness.core.session import Harness, Session
 from harness.providers.registry import ProviderRegistry
 from harness.providers.vault import ProviderName
 from harness.skills.loader import SkillDefinition, SkillRegistry
+from harness.telemetry import baggage_scope, start_span
 from harness.tools.decorator import get_active_session
 from harness.trace.events import AgentSpawned, Event
 from harness.trace.writer import JsonlSink, MemorySink, TraceSink, read_trace
@@ -185,20 +186,51 @@ class AgentRegistry:
 ChildRunnerFn = Callable[[Session, str, SkillDefinition], Coroutine[Any, Any, Any]]
 
 
+class BudgetCarveFractions(Frozen):
+    """Per-dimension fractional budget allocation carved from remaining parent capacity."""
+
+    steps: float = Field(default=0.4, gt=0.0, le=1.0)
+    tool_calls: float = Field(default=0.4, gt=0.0, le=1.0)
+    tokens: float = Field(default=0.4, gt=0.0, le=1.0)
+    wall_time_ms: float = Field(default=0.4, gt=0.0, le=1.0)
+    cost_usd: float = Field(default=0.4, gt=0.0, le=1.0)
+
+
 def carve_child_budgets(
     parent: Session,
     *,
     fraction: float = 0.4,
+    fractions: BudgetCarveFractions | Mapping[str, float] | None = None,
     skill: SkillDefinition | None = None,
 ) -> Budgets:
     """Carve bounded child budgets from remaining parent capacity (strictly <= remaining)."""
     if not 0.0 < fraction <= 1.0:
         raise ValueError(f"fraction must be in (0, 1], got {fraction}")
 
+    if isinstance(fractions, BudgetCarveFractions):
+        f_cfg = fractions
+    elif fractions is not None:
+        f_cfg = BudgetCarveFractions(
+            steps=float(fractions.get("steps", fraction)),
+            tool_calls=float(fractions.get("tool_calls", fraction)),
+            tokens=float(fractions.get("tokens", fraction)),
+            wall_time_ms=float(fractions.get("wall_time_ms", fraction)),
+            cost_usd=float(fractions.get("cost_usd", fraction)),
+        )
+    else:
+        f_cfg = BudgetCarveFractions(
+            steps=fraction,
+            tool_calls=fraction,
+            tokens=fraction,
+            wall_time_ms=fraction,
+            cost_usd=fraction,
+        )
+
     rem_steps = parent.remaining_steps
     rem_calls = parent.remaining_tool_calls
     rem_tokens = parent.remaining_tokens
     rem_wall = parent.remaining_wall_time_ms
+    rem_cost = parent.remaining_cost_usd
 
     if rem_steps < 1:
         raise HarnessHaltError(
@@ -219,10 +251,13 @@ def carve_child_budgets(
             )
         )
 
-    steps = max(1, min(rem_steps, math.floor(rem_steps * fraction)))
-    calls = max(1, min(rem_calls, math.floor(rem_calls * fraction))) if rem_calls >= 1 else 0
-    tokens = max(1, min(rem_tokens, math.floor(rem_tokens * fraction)))
-    wall = max(1, min(rem_wall, math.floor(rem_wall * fraction))) if rem_wall >= 1 else 1
+    steps = max(1, min(rem_steps, math.floor(rem_steps * f_cfg.steps)))
+    calls = max(1, min(rem_calls, math.floor(rem_calls * f_cfg.tool_calls))) if rem_calls >= 1 else 0
+    tokens = max(1, min(rem_tokens, math.floor(rem_tokens * f_cfg.tokens)))
+    wall = max(1, min(rem_wall, math.floor(rem_wall * f_cfg.wall_time_ms))) if rem_wall >= 1 else 1
+    cost_budget: float | None = None
+    if rem_cost is not None:
+        cost_budget = round(max(0.0, min(rem_cost, rem_cost * f_cfg.cost_usd)), 6)
 
     if skill is not None and skill.budget_override is not None:
         ov = skill.budget_override
@@ -230,6 +265,12 @@ def carve_child_budgets(
         calls = min(calls, ov.max_tool_calls)
         tokens = min(tokens, ov.max_tokens)
         wall = min(wall, ov.max_wall_time_ms)
+        if ov.cost_budget_usd is not None:
+            cost_budget = (
+                min(cost_budget, float(ov.cost_budget_usd))
+                if cost_budget is not None
+                else float(ov.cost_budget_usd)
+            )
 
     return Budgets(
         max_steps=steps,
@@ -237,6 +278,7 @@ def carve_child_budgets(
         max_tokens=tokens,
         max_wall_time_ms=wall,
         max_repairs=parent.budgets.max_repairs,
+        cost_budget_usd=cost_budget,
     )
 
 
@@ -249,16 +291,20 @@ class SubAgentSpawner:
         skill_registry: SkillRegistry,
         runner: ChildRunnerFn,
         budget_fraction: float = 0.4,
+        budget_fractions: BudgetCarveFractions | Mapping[str, float] | None = None,
         max_depth: int = 3,
         trace_dir: str | Path | None = None,
         escalate_budget_exceeded: bool = False,
+        escalation_policy: Literal["escalate", "return_error", "raise"] = "escalate",
     ) -> None:
         self.skill_registry = skill_registry
         self.runner = runner
         self.budget_fraction = budget_fraction
+        self.budget_fractions = budget_fractions
         self.max_depth = max_depth
         self.trace_dir = Path(trace_dir) if trace_dir is not None else None
         self.escalate_budget_exceeded = escalate_budget_exceeded
+        self.escalation_policy = escalation_policy
 
     async def spawn(
         self,
@@ -280,7 +326,10 @@ class SubAgentSpawner:
             raise ValueError(f"Unknown skill {skill_name!r}; every sub-agent requires a valid skill")
 
         child_budgets = carve_child_budgets(
-            parent, fraction=self.budget_fraction, skill=skill
+            parent,
+            fraction=self.budget_fraction,
+            fractions=self.budget_fractions,
+            skill=skill,
         )
         parent.reserve_child_budgets(child_budgets)
 
@@ -322,10 +371,25 @@ class SubAgentSpawner:
             skill_name=skill.name,
             allocated_budgets=child_budgets,
         )
+        if parent.is_tainted and parent._metrics is not None:
+            parent._metrics.record_taint_cascade()
 
         child_output: Any = None
         breach_reason: ReasonCode | None = None
-        with child_session:
+        with (
+            start_span(
+                f"subagent.{role}",
+                component="session",
+                attributes={
+                    "parent_run_id": parent.run_id,
+                    "child_run_id": child_run_id,
+                    "skill": skill.name,
+                    "spawn_depth": child_session.spawn_depth,
+                },
+            ),
+            baggage_scope(session_id=child_run_id),
+            child_session,
+        ):
             if goal_check is not None:
                 child_session.set_goal_check(goal_check.bind(child_session))
             try:
@@ -343,32 +407,52 @@ class SubAgentSpawner:
                     steps=child_session.steps,
                     tool_calls=child_session.tool_calls,
                     tokens=child_session.total_tokens,
+                    cost_usd=child_session.cost_incurred,
                     reserved=child_budgets,
                     child_tainted=child_session.is_tainted,
                     child_label=f"subagent:{role}",
                 )
 
         escalated = False
-        if breach_reason is not None:
-            escalated = True
-            parent.escalate_budget_halt(
-                breach_reason,
-                f"Sub-agent '{role}' caused parent budget exhaustion ({breach_reason.value})",
-            )
-        elif (
-            self.escalate_budget_exceeded
+        failure_reason: ReasonCode | None = breach_reason
+        if (
+            failure_reason is None
+            and self.escalate_budget_exceeded
             and child_session.status is RunStatus.BUDGET_EXCEEDED
         ):
-            escalated = True
-            child_reason = (
+            failure_reason = (
                 child_session.last_halt.reason
                 if child_session.last_halt is not None
                 else ReasonCode.BUDGET_STEPS
             )
-            parent.escalate_budget_halt(
-                child_reason,
-                f"Cascading BUDGET_EXCEEDED from sub-agent '{role}' ({child_reason.value})",
-            )
+
+        if failure_reason is not None:
+            if self.escalation_policy == "raise":
+                raise HarnessHaltError(
+                    Halt(
+                        status=RunStatus.BUDGET_EXCEEDED,
+                        reason=failure_reason,
+                        message=f"Sub-agent '{role}' budget breach ({failure_reason.value})",
+                        checkpoint=parent.checkpoint(RunStatus.BUDGET_EXCEEDED, failure_reason),
+                    )
+                )
+            if self.escalation_policy == "escalate":
+                escalated = True
+                parent.escalate_budget_halt(
+                    failure_reason,
+                    f"Sub-agent '{role}' caused budget exhaustion ({failure_reason.value})",
+                )
+
+        unused_returned = {
+            "steps": max(0, child_budgets.max_steps - child_session.steps),
+            "tool_calls": max(0, child_budgets.max_tool_calls - child_session.tool_calls),
+            "tokens": max(0, child_budgets.max_tokens - child_session.total_tokens),
+            "cost_usd": (
+                round(max(0.0, float(child_budgets.cost_budget_usd) - child_session.cost_incurred), 6)
+                if child_budgets.cost_budget_usd is not None
+                else None
+            ),
+        }
 
         return {
             "child_run_id": child_session.run_id,
@@ -378,9 +462,15 @@ class SubAgentSpawner:
             "status": child_session.status.value,
             "is_tainted": child_session.is_tainted,
             "steps_used": child_session.steps,
+            "steps_taken": child_session.steps,
             "tool_calls_used": child_session.tool_calls,
             "tokens_used": child_session.total_tokens,
+            "cost_incurred": child_session.cost_incurred,
+            "state_hash": child_session.state.hash(),
+            "carved_budgets": child_budgets.model_dump(mode="json"),
+            "unused_returned": unused_returned,
             "parent_remaining_steps": parent.remaining_steps,
+            "parent_remaining_tokens": parent.remaining_tokens,
             "budget_escalated": escalated,
             "output": child_output,
         }

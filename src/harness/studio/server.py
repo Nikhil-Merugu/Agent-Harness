@@ -23,7 +23,9 @@ import yaml
 from anyio.abc import SocketStream
 from pydantic import Field
 
+from harness.a2a import A2AAuthError, A2AMessage, A2ARouteNotFoundError, A2ARouter, A2ATimeoutError
 from harness.agents.spawner import AgentDefinition, AgentRegistry
+from harness.approvals import ApprovalWorkflowManager
 from harness.config import Settings
 from harness.context.mem0_adapter import MemoryType
 from harness.core.hashing import canonical_json
@@ -327,6 +329,8 @@ class StudioController:
         settings: Settings | None = None,
         mcp_proxy: Any | None = None,
         mem0: Any | None = None,
+        a2a_router: A2ARouter | None = None,
+        approvals: ApprovalWorkflowManager | None = None,
     ) -> None:
         self.workspace_dir = Path(workspace_dir).resolve()
         self.settings = settings
@@ -340,6 +344,10 @@ class StudioController:
         self.trace_dlq = TraceDeadLetterQueue(self.trace_dir / "dlq" / "failed_traces.jsonl")
         self.mcp_proxy = mcp_proxy
         self.mem0 = mem0
+        self.a2a_router: A2ARouter = a2a_router or A2ARouter()
+        self.approvals: ApprovalWorkflowManager = approvals or ApprovalWorkflowManager(
+            db_path=self.trace_dir.parent / "approvals.db"
+        )
 
         self.vault = vault or CredentialVault()
         self.providers = providers or ProviderRegistry(
@@ -403,11 +411,77 @@ class StudioController:
         if cache is not None:
             with contextlib.suppress(Exception):
                 await cache.close()
+        with contextlib.suppress(Exception):
+            self.approvals.store.close()
         for hook in reversed(self._close_hooks):
             with contextlib.suppress(Exception):
                 maybe = hook()
                 if inspect.isawaitable(maybe):
                     await maybe
+
+    def get_well_known_agent_card(self, *, agent_id: str | None = None) -> dict[str, Any]:
+        """Serve `/.well-known/agent-card.json` discovery payload."""
+        try:
+            return self.a2a_router.get_well_known_card(agent_id=agent_id)
+        except A2ARouteNotFoundError as exc:
+            raise StudioHttpError(404, str(exc)) from exc
+
+    async def dispatch_a2a_message(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Validate & dispatch one A2A v1.0 message through `self.a2a_router`."""
+        try:
+            msg = A2AMessage.model_validate(body)
+            rec = await self.a2a_router.send(msg)
+            return rec.model_dump(mode="json")
+        except A2ARouteNotFoundError as exc:
+            raise StudioHttpError(404, str(exc)) from exc
+        except A2AAuthError as exc:
+            raise StudioHttpError(403, str(exc)) from exc
+        except A2ATimeoutError as exc:
+            raise StudioHttpError(504, str(exc)) from exc
+
+    def get_a2a_task(self, task_id: str) -> dict[str, Any]:
+        rec = self.a2a_router.get_task(task_id)
+        if rec is None:
+            raise StudioHttpError(404, f"Unknown A2A task_id {task_id!r}")
+        return rec.model_dump(mode="json")
+
+    def list_approvals(self, *, agent_id: str | None = None) -> dict[str, Any]:
+        pending = self.approvals.list_pending(agent_id=agent_id)
+        return {
+            "pending": [cp.model_dump(mode="json") for cp in pending],
+            "count": len(pending),
+        }
+
+    def query_approval_audit(
+        self,
+        *,
+        checkpoint_id: str | None = None,
+        agent_id: str | None = None,
+        decision: str | None = None,
+    ) -> dict[str, Any]:
+        records = self.approvals.query_decisions(
+            checkpoint_id=checkpoint_id,
+            agent_id=agent_id,
+            decision=decision,
+        )
+        return {
+            "decisions": [d.model_dump(mode="json") for d in records],
+            "count": len(records),
+        }
+
+    def decide_approval(self, checkpoint_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            dec = self.approvals.submit_decision(
+                checkpoint_id,
+                decision=body.get("decision"),
+                decided_by=str(body.get("decided_by") or "human"),
+                comment=str(body.get("comment") or ""),
+                edited_args=body.get("edited_args"),
+                alternative_id=body.get("alternative_id"),
+            )
+            return dec.model_dump(mode="json")
+        except KeyError as exc:
+            raise StudioHttpError(404, str(exc)) from exc
 
     def get_providers(self) -> dict[str, Any]:
         return {
@@ -1363,14 +1437,17 @@ class StudioController:
         while True:
             is_terminal = rec is None or rec.status != RunStatus.RUNNING.value
             if rec is not None and delta_cursor < len(rec.delta_events):
-                for kind, payload in rec.delta_events[delta_cursor:]:
+                pending_deltas = rec.delta_events[delta_cursor:]
+                delta_cursor += len(pending_deltas)
+                for kind, payload in pending_deltas:
                     yield kind, None, payload
-                delta_cursor = len(rec.delta_events)
 
             if trace_path.is_file():
                 events = await anyio.to_thread.run_sync(self.read_run_events, run_id)
                 if trace_cursor < len(events):
-                    for ev in events[trace_cursor:]:
+                    new_events = events[trace_cursor:]
+                    trace_cursor += len(new_events)
+                    for ev in new_events:
                         # If loaded purely from disk (no in-memory rec), synthesize deltas once from ModelProposed.
                         if rec is None and ev.get("type") == "model_proposed":
                             thought_txt, ans_txt = self._parse_think_parts(str(ev.get("text") or ""))
@@ -1388,7 +1465,6 @@ class StudioController:
                                 )
                         seq_val = int(ev.get("seq", 0))
                         yield "harness_event", seq_val, ev
-                    trace_cursor = len(events)
 
             if is_terminal and (rec is None or delta_cursor >= len(rec.delta_events)):
                 break
@@ -2260,6 +2336,45 @@ def create_fastapi_app(
     ) -> dict[str, Any]:
         return await _run_sync(ctrl.export_eval_fixture, run_id, body)
 
+    async def api_agent_card(agent_id: str | None = None) -> dict[str, Any]:
+        return await _run_sync(ctrl.get_well_known_agent_card, agent_id=agent_id)
+
+    async def api_a2a_send(body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await ctrl.dispatch_a2a_message(body)
+        except StudioHttpError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    async def api_a2a_task(task_id: str) -> dict[str, Any]:
+        return await _run_sync(ctrl.get_a2a_task, task_id)
+
+    async def api_list_approvals(agent_id: str | None = None) -> dict[str, Any]:
+        return await _run_sync(ctrl.list_approvals, agent_id=agent_id)
+
+    async def api_approval_audit(
+        checkpoint_id: str | None = None,
+        agent_id: str | None = None,
+        decision: str | None = None,
+    ) -> dict[str, Any]:
+        return await _run_sync(
+            ctrl.query_approval_audit,
+            checkpoint_id=checkpoint_id,
+            agent_id=agent_id,
+            decision=decision,
+        )
+
+    async def api_decide_approval(checkpoint_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        return await _run_sync(ctrl.decide_approval, checkpoint_id, body)
+
+    app.add_api_route("/.well-known/agent-card.json", api_agent_card, methods=["GET"])
+    app.add_api_route("/a2a/messages", api_a2a_send, methods=["POST"])
+    app.add_api_route("/a2a/tasks/{task_id}", api_a2a_task, methods=["GET"])
+    app.add_api_route("/api/approvals", api_list_approvals, methods=["GET"])
+    app.add_api_route("/api/approvals/audit", api_approval_audit, methods=["GET"])
+    app.add_api_route("/api/approvals/{checkpoint_id}/decide", api_decide_approval, methods=["POST"])
+
     app.add_api_route("/health", api_health, methods=["GET"])
     app.add_api_route("/metrics", api_prometheus_metrics, methods=["GET"])
     app.add_api_route("/api/metrics", api_metrics_json, methods=["GET"])
@@ -2459,6 +2574,58 @@ class StudioServer:
                             f"{self._cors_headers(origin)}"
                             f"Connection: close\r\n\r\n".encode("ascii")
                             + prom_bytes
+                        )
+                        return
+                    if method == "GET" and path == "/.well-known/agent-card.json":
+                        await self._send_json(
+                            conn,
+                            200,
+                            await anyio.to_thread.run_sync(self.controller.get_well_known_agent_card),
+                            origin=origin,
+                        )
+                        return
+                    if method == "POST" and path == "/a2a/messages":
+                        payload = json.loads(body_bytes.decode("utf-8"))
+                        await self._send_json(
+                            conn,
+                            200,
+                            await self.controller.dispatch_a2a_message(payload),
+                            origin=origin,
+                        )
+                        return
+                    if method == "GET" and path.startswith("/a2a/tasks/"):
+                        tid = path.removeprefix("/a2a/tasks/")
+                        await self._send_json(
+                            conn,
+                            200,
+                            await anyio.to_thread.run_sync(self.controller.get_a2a_task, tid),
+                            origin=origin,
+                        )
+                        return
+                    if method == "GET" and path == "/api/approvals":
+                        await self._send_json(
+                            conn,
+                            200,
+                            await anyio.to_thread.run_sync(self.controller.list_approvals),
+                            origin=origin,
+                        )
+                        return
+                    if method == "GET" and path == "/api/approvals/audit":
+                        await self._send_json(
+                            conn,
+                            200,
+                            await anyio.to_thread.run_sync(self.controller.query_approval_audit),
+                            origin=origin,
+                        )
+                        return
+                    if method == "POST" and path.startswith("/api/approvals/") and path.endswith("/decide"):
+                        cid = path.removeprefix("/api/approvals/").removesuffix("/decide").strip("/")
+                        payload = json.loads(body_bytes.decode("utf-8"))
+                        await self._send_json(
+                            conn,
+                            200,
+                            await anyio.to_thread.run_sync(self.controller.decide_approval, cid, payload),
+                            origin=origin,
                         )
                         return
                     if method == "GET" and path == "/api/metrics":

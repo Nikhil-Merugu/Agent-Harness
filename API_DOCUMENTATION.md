@@ -70,6 +70,30 @@ def refund(order_id: str, refund_amount: float) -> dict[str, object]:
 - **Scaled deployment fields:** `database_url`, `db_pool_size` (`10`), `db_max_overflow` (`20`), `db_pool_pre_ping` (`True`), `redis_cluster_nodes` (`"host:port,..."`, parsed via `.parsed_redis_cluster_nodes()`), `qdrant_url`, `studio_host`, `studio_port`, `otel_service_name`, `otel_otlp_endpoint`.
 - **Helpers:** `load_settings(env_file=".env", **overrides)`, `get_settings()`, and `clear_settings_cache()`.
 
+### 1.4 Extensible v3.0 Plugin System (`harness.plugins`)
+- **Registry & Hooks (`harness.plugins.base`):** `Plugin` ABC (`initialize`, `shutdown`, `health_check`, `reconfigure`), `PluginType` (`cache`, `executor`, `guard`, `memory`, `trace_writer`, `provider`, `custom`), `PluginRegistry` (topological dependency sort + reverse shutdown), and `LifecycleHook` (`session_started`, `guard_triggered`, `tool_executed`, `run_completed`).
+- **Executor Plugins (`harness.plugins.executors`):** `ToolExecutorPlugin`, `ThreadPoolExecutorPlugin`, `ProcessPoolExecutorPlugin`, `DistributedExecutorPlugin`, `LambdaExecutorPlugin`, `ContainerExecutorPlugin` (`Harness(..., executor_plugin=..., tool_executors={...})`).
+- **Guard Plugins (`harness.plugins.guards`):** Priority-ordered `GuardPlugin` (`DataPolicyGuard`, `CostGuard`, `RateLimitGuard`, `SemanticSimilarityGuard`, `LLMClassifierGuard`).
+- **Memory & Trace Plugins (`harness.plugins.memory`, `harness.plugins.trace_writers`):** `MemoryPlugin` (`LocalMem0MemoryPlugin`, `CloudMem0MemoryPlugin`, `ChromaMemoryPlugin`, `PgVectorMemoryPlugin`, `PineconeMemoryPlugin`, `WeaviateMemoryPlugin`, `RedisVectorMemoryPlugin` with `.guarded_add()`) and stream-native `MultiplexTraceWriter` (background periodic flushing `batch_size=100`/`flush_interval_ms=500`, `max_queue_size`, `backpressure=True|False`, `writer_timeout_ms`, graceful `shutdown(timeout_ms=...)`, and `.metrics_snapshot()`) fanning out across `jsonl`, `s3`, `datadog`, `cloudflare_logpush`, `loki`, `kafka`, and `webhook`.
+- **Async Spans & Flush Tuning (`Harness` / `Session`):** `async with harness.trace_span("op.name", attributes={...}) as span:` (`TraceSpanCompleted`) automatically records duration and outcome; `Harness(..., trace_flush_interval_ms=...)` and `harness.session(..., trace_flush_interval_ms=...)` tune flush cadence per environment/session.
+- **YAML Config & Hot-Reload (`harness.plugins.config`):** `PluginManager.from_yaml(...)`, `Harness.from_config(path)`, `hot_reload()`, `substitute_env_vars()`, and `validate_plugin_config_file()`.
+
+### 1.5 OpenTelemetry-First Observability (`harness.telemetry`, `harness.studio.observability`)
+- **W3C Trace Context & Baggage (`harness.telemetry`):** `start_span(name, component=..., kind=..., attributes=...)`, `@traced(span_name, component=...)`, `baggage_scope(session_id=..., user_id=...)`, `inject_w3c_headers(headers)`, `extract_w3c_headers(headers)`, `extracted_context_scope(headers)`, `get_telemetry_collector()`, `parse_traceparent()`, and `parse_baggage()`. Parent-child spans and `traceparent`/`baggage` propagate automatically across `Session`, guards, cache lookups, tool execution, `SubAgentSpawner`, `ProviderRegistry` HTTP headers, and `MCPProxy` / `SubprocessMCPUpstream`.
+- **Vendor-Neutral Exporters (`OpenTelemetryConfig`, `configure_opentelemetry`):** Resolves `OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_JAEGER_AGENT_HOST`/`PORT`, and `OTEL_TRACES_EXPORTER` (`otlp`, `jaeger`, `honeycomb`, `datadog`, `newrelic`, `console`/`stderr`, `auto`), exporting structured `[otel-dev]` spans to `stderr` when running locally with zero SDK dependencies.
+- **Full `HarnessMetrics` Telemetry Suite:** Captures latency percentiles (`p50`/`p95`/`p99` per tool, guard, and cache backend via `COMPONENT_METERS`), call counters by outcome & provider/model, cache stats (`harness_cache_hit_rate`, evictions/rate, hit/miss latencies), guard checks/rejection rates/reason codes, token & USD cost attribution (`by_model`, `by_provider`, `per_session`), taint tracking (`taint_events`, `tainted_writes_blocked`, `cascade_count`), and error rates (by tool, error type, and guard).
+
+### 1.6 Declarative Workflow DAGs (`harness.workflows`)
+- **Models & Validation (`harness.workflows.models`, `harness.workflows.loader`):** `WorkflowDefinition`, `WorkflowNode` (`TOOL_CALL`, `BRANCH`, `LOOP`, `PARALLEL`, `MERGE`, `HUMAN_APPROVAL`), `WorkflowEdge`, `NodeGuardConfig`, `MergeStrategy` (`sum`, `avg`, `min`, `max`, `count`, `concat`, `flatten`, `merge_dict`, `pick_first`, `pick_last`, `all`), `parse_workflow_yaml()`, `load_workflow_file()`, and `validate_workflow_file()` (enforcing strict acyclic DAG invariants via Kahn's topological sort).
+- **Expressions & Visualization (`harness.workflows.expr`, `harness.workflows.visualize`):** AST-sandboxed Jinja2-style evaluator (`evaluate_expression`, `render_template_value`) supporting `if ... then ... else ...`, `{{ ... }}` templates, filters, and dotted lookups; `render_mermaid()` and `render_graphviz()` generate Mermaid flowcharts and Graphviz DOT graphs.
+- **DAG Execution Engine (`harness.workflows.engine`):** `WorkflowEngine(harness)` schedules ready dependency waves in parallel via `anyio`, enforces per-node guards/timeouts/retries through `Session.execute()`, evaluates conditional branches (`expression` or `decision_tool`), runs iterative loops (`until`/`max_iterations` including nested human approvals), aggregates parallel branches with `MERGE`, and supports pause/resume (`WorkflowCheckpoint`, `engine.resume()`).
+
+### 1.7 Phase 2 Orchestration: A2A v1.0, Supervisor, HITL Approvals, & Bounded Sub-Agents
+- **Agent2Agent Protocol (`harness.a2a`):** `AgentCard` (`/.well-known/agent-card.json` discovery), `A2AMessage` (`delegate_task`, `request_info`, `async_result`, `reply_to_message_id`, `deadline_ms`), `A2ATaskRecord` lifecycle (`submitted` -> `working` -> `completed` | `failed` | `rejected`), `A2ARouter` (OAuth/token scope enforcement via `TokenScopeVerifier`, transparent timeouts & retries, W3C `start_span`/`extracted_context_scope`), and `A2AAgentClient`.
+- **Supervisor Agent (`harness.agents.supervisor`):** `SupervisorAgent` delegates tasks over A2A to isolated `WorkerAgentSpec` sessions (`OrchestrationPattern.SEQUENTIAL`, `FAN_OUT_FAN_IN`, `DYNAMIC`) with LLM or custom routing classification, latency/cost SLA monitoring, LLM-as-judge/custom quality scoring, and `FailurePolicy` (`retry`, `escalate`, `fail`).
+- **HITL Approval Workflows (`harness.approvals`):** `ApprovalCheckpoint` (suggested action, selectable `ApprovalChoice` alternatives, `deadline_ms`, `escalation_target`), pluggable notification adapters (`InAppNotifier`, `WebhookNotifier`, `SlackNotifier`, `TeamsNotifier`, `EmailNotifier`), `ApprovalAuditStore` (SQLite + in-memory queryable compliance log), and `ApprovalWorkflowManager` (coroutine wakeup + automatic timeout escalation).
+- **Bounded Sub-Agent Budget Carving (`harness.agents.spawner`, `Budgets`):** `Budgets.cost_budget_usd`, `BudgetCarveFractions`, per-dimension `carve_child_budgets()`, actual child usage billing & unused budget return, monotonic taint propagation, and `escalation_policy` (`"escalate" | "return_error" | "raise"`).
+
 ---
 
 ## 2. Core Data Models & `ReasonCode`
@@ -97,8 +121,8 @@ REST & SSE endpoints exposed by `create_fastapi_app(...)` / `StudioServer` (with
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
 | `/health` | `GET` | Concurrent subsystem readiness probe (`cache`, `mem0`, `mcp_proxy`, `trace_dlq`; returns `200` healthy/degraded or `503` unhealthy via `harness.studio.health`) |
-| `/metrics` | `GET` | Prometheus text exposition (`harness_session_duration_ms`, `harness_tool_calls_total`, `harness_cache_hit_rate`, `harness_circuit_breaker_trips`, `harness_taint_blocks`, HTTP p50/p95/p99) |
-| `/api/metrics` | `GET` | JSON percentile latency (p50/p95/p99), error rate, cache, breaker, taint, and OpenTelemetry status |
+| `/metrics` | `GET` | Prometheus text exposition (`harness_session_duration_ms`, `harness_tool_calls_total`, `harness_cache_hit_rate`, `harness_circuit_breaker_trips`, `harness_taint_blocks`, `harness_taint_events_total`, `harness_taint_cascades_total`, `harness_guard_checks_total`, `harness_tokens_total`, `harness_cost_usd_total`, HTTP p50/p95/p99) |
+| `/api/metrics` | `GET` | JSON percentile latency (p50/p95/p99 per tool/guard/cache/HTTP), error rates, cache evictions/latencies, guard rejections, cost attribution, taint cascades, and OpenTelemetry status |
 | `/api/providers` | `GET` / `POST` | List/save BYOK provider configs (including expiration/refresh metadata & breaker states) |
 | `/api/providers/audit` | `GET` | Read credential-free provider usage, token rotation, rate-limit, and failover audit log |
 | `/api/skills` | `GET` / `POST` | List or author `SKILL.md` bundles (`name`, `allowed_tools`, `taint_policy`, instructions) |
@@ -116,6 +140,12 @@ REST & SSE endpoints exposed by `create_fastapi_app(...)` / `StudioServer` (with
 | `/api/runs/{run_id}/fork` | `POST` | Branch a new deterministic run from step $N$ with optional task/args/state overrides |
 | `/api/runs/{run_id}/turn` | `POST` | Continue a completed (`done`) run with a multi-turn follow-up (`Session.continue_turn`) |
 | `/api/runs/{run_id}/export-fixture` | `POST` | Export completed or halted run (`model_turns`, `tool_stubs`, `turns`, `assert`) to `evals/fixtures/<category>/<fixture_id>.yaml` |
+| `/.well-known/agent-card.json` | `GET` | A2A v1.0 Agent Card discovery endpoint (`AgentCard`) |
+| `/a2a/messages` | `POST` | Dispatch an `A2AMessage` across registered A2A agents with OAuth scope checks |
+| `/a2a/tasks/{task_id}` | `GET` | Inspect `A2ATaskRecord` state, attempts, latency, and lifecycle history |
+| `/api/approvals` | `GET` | List pending `ApprovalCheckpoint` requests awaiting human review |
+| `/api/approvals/{checkpoint_id}/decide` | `POST` | Submit human `approve` / `edit` / `deny` decision or select an alternative choice |
+| `/api/approvals/audit` | `GET` | Query immutable `ApprovalDecision` audit trail |
 
 ---
 
@@ -151,6 +181,20 @@ harness bench-cache --calls 200 [--json]
 Runs concurrent multi-session stress (`concurrent_sessions`), SQLite WAL write contention (`cache_write_contention`), and Mem0 cosine vector search scale (`mem0_search_scale`) load benchmarks:
 ```bash
 harness bench-load --sessions 24 --cache-ops 30 --mem0-corpus 2500 --queries 50 [--json]
+```
+
+### `harness config validate`
+Validates declarative v3.0 plugin YAML files (`plugins`, `cache_primary`, `tool_executor`, `guards`, `memory`, `trace`), `${ENV_VAR}` placeholders, version constraints, and dependency order:
+```bash
+harness config validate harness.plugins.yaml [--strict-env] [--json]
+```
+
+### `harness workflow validate` & `harness workflow visualize`
+Validates declarative workflow DAG YAML definitions (schema, references, acyclicity) and exports Mermaid or Graphviz DOT diagrams:
+```bash
+harness workflow validate pipeline.yaml [--strict-env] [--json]
+harness workflow visualize pipeline.yaml --format mermaid [-o pipeline.mmd]
+harness workflow visualize pipeline.yaml --format dot [-o pipeline.dot]
 ```
 
 ### `harness mcp-proxy`

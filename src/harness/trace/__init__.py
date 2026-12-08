@@ -8,6 +8,7 @@ from harness.trace.events import (
     RunStarted,
     ToolFinished,
     ToolStarted,
+    TraceSpanCompleted,
     event_adapter,
 )
 from harness.trace.replay import ReplayResult, ReplayStep, TraceReplayEngine
@@ -40,6 +41,7 @@ __all__ = [
     "TraceDeadLetterQueue",
     "TraceReplayEngine",
     "TraceSink",
+    "TraceSpanCompleted",
     "Tracer",
     "event_adapter",
     "read_trace",
