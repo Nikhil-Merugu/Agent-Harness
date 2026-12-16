@@ -14,6 +14,52 @@
 
 ---
 
+## Architecture
+
+```mermaid
+flowchart TB
+    subgraph Caller["1. Caller & Model Layer (Stochastic)"]
+        LLM["Agent Loop / LLM (OpenAI, Anthropic, DeepSeek, Ollama)"]
+        Skills["SkillRegistry & ContextAssembler (SKILL.md masking, 4-slot prompt)"]
+        Vault["CredentialVault & ProviderRegistry (BYOK 0600 vault, failover, rate limits)"]
+    end
+
+    subgraph Boundary["2. Trust Boundary Adapters"]
+        Adapters["@harness.tool | Session.execute() | MCPProxy | WorkflowEngine"]
+    end
+
+    subgraph Runtime["3. Deterministic Execution CPU (No LLM in Guard Path)"]
+        direction TB
+        G1["SchemaGuard & Strict JSON (extra='forbid', strict=True)"]
+        G2["PreContractGuard & PolicyGuard (requires, arg allowlists, predicates)"]
+        G3["TaintGuard & Mode Gate (sticky is_tainted, PLAN, SUPERVISED)"]
+        G4["BudgetGuard, CycleDetector & CircuitBreaker (steps, tokens, wall-ms, OPEN/loop halts)"]
+        G5["Canonical SHA-256 Cache (SQLite WAL, Redis)"]
+        G6["Executors & Connectors (Thread/Process, mcp-sql, mcp-fs, SubAgentSpawner, Mem0)"]
+        G7["PostContractGuard, StateDiff & Tracer (output schema, JSONL, Multiplex + DLQ)"]
+        G1 --> G2 --> G3 --> G4 --> G5 --> G6 --> G7
+    end
+
+    subgraph HITL["4. HITL, Replay & Eval"]
+        Approvals["ApprovalWorkflowManager (approve/edit/deny, TaintDeclassified)"]
+        Verify["Studio UI (SSE) | TraceReplayEngine (--from-step N) | harness eval (Chaos + pass@k)"]
+    end
+
+    LLM --> Adapters
+    Skills -.->|masks tools| Adapters
+    Vault -.->|keys stay outside traces| LLM
+    Adapters --> G1
+
+    G1 -.->|"ContractViolation.render() [REPAIR]"| LLM
+    G2 -.->|"ContractViolation.render() [REPAIR]"| LLM
+    G3 <-->|"HALTED_NEEDS_HUMAN / scoped clearance"| Approvals
+    G4 -.->|"Halt(Checkpoint)"| LLM
+    G7 -->|"Ok(value)"| LLM
+    G7 --> Verify
+```
+
+---
+
 ## Features Added
 
 ### Core Execution Kernel & Guards (v1.0)
@@ -132,7 +178,7 @@ cd Agent-Harness
 pip install -e ".[dev]"
 pytest -v
 
-# Or with uv (PEP 735 `[dependency-groups]` installs dev tools automatically):
+# Or with uv (PEP 735 `[dependency-groups]` installs dev tools automatically; on older uv, run `uv run --extra dev pytest -v`):
 uv run pytest -v
 
 harness eval evals/suite.yaml --min-pass-rate 0.95 --baseline evals/baseline.json
