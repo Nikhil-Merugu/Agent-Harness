@@ -1,0 +1,46 @@
+# Core runtime dependencies (mirrored from pyproject.toml; requires Python >=3.11)
+pydantic>=2.6,<3.0
+anyio>=4.3
+typer>=0.12
+rich>=13.7
+pyyaml>=6.0
+
+# Development & test dependencies
+pytest>=8
+ruff
+mypy
+types-PyYAML
+
+# Optional extras (uncomment as needed, or run `pip install -e ".[all]"`)
+# --- studio ---
+# fastapi>=0.115
+# uvicorn[standard]>=0.30
+# sse-starlette>=2.1
+
+# --- redis ---
+# redis>=5.0
+
+# --- mcp-data ---
+# mcp>=2.0
+# duckdb>=1.0
+# sqlglot>=25.0
+
+# --- mem0 ---
+# mem0ai>=0.1.100
+# qdrant-client>=1.9
+
+# --- eval-live ---
+# openai>=1.30
+# anthropic>=0.28
+
+# --- observability ---
+# opentelemetry-api>=1.25
+# opentelemetry-sdk>=1.25
+# opentelemetry-exporter-otlp>=1.25
+# opentelemetry-instrumentation-fastapi>=0.46b0
+# opentelemetry-instrumentation-redis>=0.46b0
+
+# --- deploy ---
+# pydantic-settings>=2.2
+# sqlalchemy[asyncio]>=2.0
+# asyncpg>=0.29

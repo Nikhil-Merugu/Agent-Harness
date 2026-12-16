@@ -216,7 +216,7 @@ def now_ms() -> int:
 
 
 class TaintGuard:
-    """Blocks WRITE tools while session is tainted unless `allow_when_tainted=True`."""
+    """Blocks WRITE tools while session is tainted unless `allow_when_tainted=True` or approved."""
 
     name: str = "taint"
 
@@ -226,12 +226,18 @@ class TaintGuard:
         *,
         is_tainted: bool,
         taint_sources: tuple[str, ...] = (),
+        declassified_tools: frozenset[str] = frozenset(),
+        declassified_call_ids: frozenset[str] = frozenset(),
     ) -> tuple[Verdict, ContractViolation | None]:
         if not is_tainted:
             return Verdict.allow(), None
         if ctx.spec.side_effect is not SideEffect.WRITE:
             return Verdict.allow(), None
         if ctx.spec.allow_when_tainted:
+            return Verdict.allow(), None
+        if ctx.call.tool in declassified_tools:
+            return Verdict.allow(), None
+        if ctx.call.call_id is not None and ctx.call.call_id in declassified_call_ids:
             return Verdict.allow(), None
 
         sources_desc = ", ".join(taint_sources) if taint_sources else "untrusted output"

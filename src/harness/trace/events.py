@@ -171,6 +171,21 @@ class TraceSpanCompleted(_Base):
     _check_attributes = field_validator("attributes")(_validate_json_dict)
 
 
+class TaintDeclassified(_Base):
+    """Records an explicit, human-approved taint clearance or scoped exception."""
+
+    type: Literal["taint_declassified"] = "taint_declassified"
+    step: NonNegativeInt = 0
+    checkpoint_id: Identifier
+    decided_by: str
+    decision: Literal["approve", "edit"]
+    scope: Literal["tool", "call", "session"]
+    allowed_tools: list[Identifier] = Field(default_factory=list)
+    allowed_call_ids: list[Identifier] = Field(default_factory=list)
+    cleared_sources: list[str] = Field(default_factory=list)
+    comment: str = ""
+
+
 Event = Annotated[
     RunStarted
     | ModelProposed
@@ -180,6 +195,7 @@ Event = Annotated[
     | MemoryRetrieved
     | AgentSpawned
     | TraceSpanCompleted
+    | TaintDeclassified
     | RunFinished,
     Field(discriminator="type"),
 ]

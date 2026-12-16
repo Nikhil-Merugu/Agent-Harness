@@ -182,7 +182,12 @@ from harness.telemetry import (
     traced,
 )
 from harness.tools import ToolExecutor, ToolRegistry, ToolSpec, tool
-from harness.trace.events import AgentSpawned, MemoryRetrieved, TraceSpanCompleted
+from harness.trace.events import (
+    AgentSpawned,
+    MemoryRetrieved,
+    TaintDeclassified,
+    TraceSpanCompleted,
+)
 from harness.trace.writer import (
     AsyncJsonlSink,
     JsonlSink,
@@ -333,6 +338,7 @@ __all__ = [
     "SubprocessMCPUpstream",
     "SupervisorAgent",
     "SupervisorResult",
+    "TaintDeclassified",
     "TeamsNotifier",
     "ToolCall",
     "ToolExecutionResult",

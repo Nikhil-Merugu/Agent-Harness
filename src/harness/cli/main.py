@@ -119,25 +119,53 @@ def _render_live_report(report: LiveSuiteReport, *, min_pass_rate: float, passed
     table.add_column("Trials", justify="right")
     table.add_column("Unwrapped Task Success (95% CI)", justify="right")
     table.add_column("Harness Task Success (95% CI)", justify="right", style="bold green")
+    table.add_column(f"Pass@1 / Pass@{report.pass_k}", justify="right")
+    table.add_column("Repair Recovery (95% CI)", justify="right")
 
     for c in report.cases:
         u_ci = f"[{c.unwrapped_ci_95[0] * 100:.0f}%, {c.unwrapped_ci_95[1] * 100:.0f}%]"
         w_ci = f"[{c.wrapped_ci_95[0] * 100:.0f}%, {c.wrapped_ci_95[1] * 100:.0f}%]"
+        if c.repair_recovery_rate is not None:
+            r_ci = (
+                f"[{c.repair_recovery_ci_95[0] * 100:.0f}%, "
+                f"{c.repair_recovery_ci_95[1] * 100:.0f}%]"
+            )
+            r_str = (
+                f"{c.repair_recovery_rate * 100:.1f}% "
+                f"({c.repair_recovered_trials}/{c.repair_triggered_trials}) {r_ci}"
+            )
+        else:
+            r_str = "-"
         table.add_row(
             c.fixture_id,
             str(c.trials),
             f"{c.unwrapped_rate * 100:.1f}% {u_ci}",
             f"{c.wrapped_rate * 100:.1f}% {w_ci}",
+            f"{c.wrapped_pass_at_1 * 100:.1f}% / {c.wrapped_pass_at_k * 100:.1f}%",
+            r_str,
         )
 
     table.add_section()
     tu_ci = f"[{report.unwrapped_ci_95[0] * 100:.1f}%, {report.unwrapped_ci_95[1] * 100:.1f}%]"
     tw_ci = f"[{report.wrapped_ci_95[0] * 100:.1f}%, {report.wrapped_ci_95[1] * 100:.1f}%]"
+    if report.repair_recovery_rate is not None:
+        tr_ci = (
+            f"[{report.repair_recovery_ci_95[0] * 100:.1f}%, "
+            f"{report.repair_recovery_ci_95[1] * 100:.1f}%]"
+        )
+        tr_str = (
+            f"{report.repair_recovery_rate * 100:.1f}% "
+            f"({report.repair_recovered_trials}/{report.repair_triggered_trials}) {tr_ci}"
+        )
+    else:
+        tr_str = "-"
     table.add_row(
         "TASK SUCCESS RATE",
         str(report.total_trials),
         f"{report.unwrapped_rate * 100:.1f}% {tu_ci}",
         f"{report.wrapped_rate * 100:.1f}% {tw_ci}",
+        f"{report.wrapped_pass_at_1 * 100:.1f}% / {report.wrapped_pass_at_k * 100:.1f}%",
+        tr_str,
         style="bold",
     )
     console.print(table)
@@ -172,6 +200,10 @@ def eval_command(
         int,
         typer.Option("--trials", min=1, help="Trials per fixture in live mode."),
     ] = 3,
+    pass_k: Annotated[
+        int | None,
+        typer.Option("--pass-k", min=1, help="k for unbiased pass@k in live mode (default: trials)."),
+    ] = None,
     cassette_dir: Annotated[
         Path,
         typer.Option("--cassette-dir", help="Cassette directory for live-mode recording/replay."),
@@ -202,6 +234,7 @@ def eval_command(
             suite,
             cassette_dir=cassette_dir,
             trials=trials,
+            pass_k=pass_k,
             provider=provider,
             model=model,
             record=record,

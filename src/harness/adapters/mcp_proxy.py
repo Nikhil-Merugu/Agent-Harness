@@ -256,8 +256,14 @@ class SubprocessMCPUpstream:
                         await proc.stdin.aclose()
                 with contextlib.suppress(Exception):
                     proc.terminate()
-                await proc.aclose()
                 with contextlib.suppress(Exception):
+                    await proc.aclose()
+                transport = getattr(proc, "_transport", None)
+                if transport is not None:
+                    with contextlib.suppress(Exception):
+                        transport.close()
+                with contextlib.suppress(Exception):
+                    await anyio.lowlevel.checkpoint()
                     await anyio.lowlevel.checkpoint()
 
 
@@ -1115,8 +1121,10 @@ class MCPProxy:
         try:
             await listener.serve(_handle_conn)
         finally:
-            await listener.aclose()
-            await self.aclose()
+            with anyio.CancelScope(shield=True):
+                with contextlib.suppress(Exception):
+                    await listener.aclose()
+                await self.aclose()
 
     async def aclose(self) -> None:
         with anyio.CancelScope(shield=True):

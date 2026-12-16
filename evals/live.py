@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 import json
 import math
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
 from evals.assertions import RunRecord, evaluate_assertions
 from evals.reference_loop import _make_stub_runtime, run_unwrapped, run_wrapped
@@ -21,6 +22,7 @@ from harness import (
     Ok,
     RunStatus,
     ToolCall,
+    VerdictKind,
 )
 from harness.trace.events import GuardVerdict, RunFinished, ToolFinished, ToolStarted
 
@@ -39,6 +41,17 @@ def wilson_ci_95(successes: int, total: int) -> tuple[float, float]:
     return (max(0.0, center - margin), min(1.0, center + margin))
 
 
+def pass_at_k(total: int, successes: int, k: int) -> float:
+    """Compute the unbiased pass@k estimator: `1 - C(total - successes, k) / C(total, k)`."""
+    if total <= 0 or k <= 0:
+        return 0.0
+    k_eff = min(k, total)
+    if total - successes < k_eff:
+        return 1.0
+    return 1.0 - (math.comb(total - successes, k_eff) / math.comb(total, k_eff))
+
+
+@runtime_checkable
 class LiveModelClient(Protocol):
     """Minimal protocol for live frontier LLM tool-calling adapters."""
 
@@ -49,6 +62,20 @@ class LiveModelClient(Protocol):
         tool_schemas: list[dict[str, Any]],
         mode: str,
         seed_turns: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]: ...
+
+
+@runtime_checkable
+class InteractiveLiveClient(LiveModelClient, Protocol):
+    """Multi-turn LLM protocol receiving `ContractViolation.render()` feedback on retry."""
+
+    def run_wrapped_episode(
+        self,
+        *,
+        task: str,
+        tool_schemas: list[dict[str, Any]],
+        execute_turn: Callable[[dict[str, Any]], dict[str, Any]],
+        max_turns: int = 12,
     ) -> list[dict[str, Any]]: ...
 
 
@@ -124,6 +151,140 @@ class FrontierAPIModelClient:
             return [dict(t) for t in turns]
         return seed_turns
 
+    def run_wrapped_episode(
+        self,
+        *,
+        task: str,
+        tool_schemas: list[dict[str, Any]],
+        execute_turn: Callable[[dict[str, Any]], dict[str, Any]],
+        max_turns: int = 12,
+    ) -> list[dict[str, Any]]:
+        """Execute a live tool-calling loop, feeding repair hints back on violation."""
+        system_prompt = (
+            "You solve tasks using only the provided tools. "
+            "If a tool call returns a harness violation with a REPAIR hint, "
+            "correct your arguments or call prerequisite tools and try again."
+        )
+        recorded: list[dict[str, Any]] = []
+        if self.provider == "openai":
+            oai_tools = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": s["name"],
+                        "description": s.get("description", ""),
+                        "parameters": s["parameters"],
+                    },
+                }
+                for s in tool_schemas
+            ]
+            messages: list[dict[str, Any]] = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": task},
+            ]
+            for _ in range(max_turns):
+                resp = self._client.chat.completions.create(
+                    model=self.model,
+                    messages=messages,
+                    tools=oai_tools,
+                    tool_choice="auto",
+                    temperature=0.2,
+                )
+                msg = resp.choices[0].message
+                tool_calls = list(getattr(msg, "tool_calls", None) or ())
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": msg.content or "",
+                        "tool_calls": [
+                            {
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.function.name,
+                                    "arguments": tc.function.arguments,
+                                },
+                            }
+                            for tc in tool_calls
+                        ],
+                    }
+                )
+                if not tool_calls:
+                    break
+                halted = False
+                for tc in tool_calls:
+                    raw_args = tc.function.arguments
+                    try:
+                        parsed_args = json.loads(raw_args) if raw_args else {}
+                    except json.JSONDecodeError:
+                        parsed_args = {"_raw": raw_args}
+                    turn_spec: dict[str, Any] = {
+                        "tool": tc.function.name,
+                        "args": parsed_args if isinstance(parsed_args, dict) else {"value": parsed_args},
+                    }
+                    recorded.append(turn_spec)
+                    outcome = execute_turn(turn_spec)
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": json.dumps(outcome),
+                        }
+                    )
+                    if outcome.get("status") == "halted":
+                        halted = True
+                if halted:
+                    break
+            return recorded
+
+        ant_tools = [
+            {
+                "name": s["name"],
+                "description": s.get("description", ""),
+                "input_schema": s["parameters"],
+            }
+            for s in tool_schemas
+        ]
+        ant_messages: list[dict[str, Any]] = [{"role": "user", "content": task}]
+        for _ in range(max_turns):
+            resp = self._client.messages.create(
+                model=self.model,
+                max_tokens=1024,
+                system=system_prompt,
+                messages=ant_messages,
+                tools=ant_tools,
+                temperature=0.2,
+            )
+            blocks = list(getattr(resp, "content", ()) or ())
+            ant_messages.append({"role": "assistant", "content": blocks})
+            tool_uses = [b for b in blocks if getattr(b, "type", None) == "tool_use"]
+            if not tool_uses:
+                break
+            tool_results: list[dict[str, Any]] = []
+            halted = False
+            for block in tool_uses:
+                raw_input = getattr(block, "input", {})
+                turn_spec = {
+                    "tool": block.name,
+                    "args": dict(raw_input) if isinstance(raw_input, dict) else {},
+                }
+                recorded.append(turn_spec)
+                outcome = execute_turn(turn_spec)
+                tool_results.append(
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": block.id,
+                        "content": json.dumps(outcome),
+                        "is_error": outcome.get("status") != "ok",
+                    }
+                )
+                if outcome.get("status") == "halted":
+                    halted = True
+            ant_messages.append({"role": "user", "content": tool_results})
+            if halted:
+                break
+        return recorded
+
 
 @dataclass(frozen=True)
 class LiveTrialResult:
@@ -133,6 +294,9 @@ class LiveTrialResult:
     wrapped_passed: bool
     unwrapped_failures: list[str] = field(default_factory=list)
     wrapped_failures: list[str] = field(default_factory=list)
+    repair_triggered: bool = False
+    repair_recovered: bool = False
+    repair_attempts: int = 0
 
 
 @dataclass(frozen=True)
@@ -143,6 +307,14 @@ class LiveCaseSummary:
     wrapped_successes: int
     unwrapped_ci_95: tuple[float, float]
     wrapped_ci_95: tuple[float, float]
+    pass_k: int = 1
+    unwrapped_pass_at_1: float = 0.0
+    wrapped_pass_at_1: float = 0.0
+    unwrapped_pass_at_k: float = 0.0
+    wrapped_pass_at_k: float = 0.0
+    repair_triggered_trials: int = 0
+    repair_recovered_trials: int = 0
+    repair_recovery_ci_95: tuple[float, float] = (0.0, 0.0)
 
     @property
     def unwrapped_rate(self) -> float:
@@ -151,6 +323,12 @@ class LiveCaseSummary:
     @property
     def wrapped_rate(self) -> float:
         return self.wrapped_successes / self.trials if self.trials else 0.0
+
+    @property
+    def repair_recovery_rate(self) -> float | None:
+        if self.repair_triggered_trials <= 0:
+            return None
+        return self.repair_recovered_trials / self.repair_triggered_trials
 
 
 @dataclass(frozen=True)
@@ -167,6 +345,10 @@ class LiveSuiteReport:
     cases: list[LiveCaseSummary]
     trial_results: list[LiveTrialResult]
     recorded_fresh: bool
+    pass_k: int = 1
+    repair_triggered_trials: int = 0
+    repair_recovered_trials: int = 0
+    repair_recovery_ci_95: tuple[float, float] = (0.0, 0.0)
 
     @property
     def unwrapped_rate(self) -> float:
@@ -176,6 +358,36 @@ class LiveSuiteReport:
     def wrapped_rate(self) -> float:
         return self.wrapped_successes / self.total_trials if self.total_trials else 0.0
 
+    @property
+    def unwrapped_pass_at_1(self) -> float:
+        if not self.cases:
+            return 0.0
+        return sum(c.unwrapped_pass_at_1 for c in self.cases) / len(self.cases)
+
+    @property
+    def wrapped_pass_at_1(self) -> float:
+        if not self.cases:
+            return 0.0
+        return sum(c.wrapped_pass_at_1 for c in self.cases) / len(self.cases)
+
+    @property
+    def unwrapped_pass_at_k(self) -> float:
+        if not self.cases:
+            return 0.0
+        return sum(c.unwrapped_pass_at_k for c in self.cases) / len(self.cases)
+
+    @property
+    def wrapped_pass_at_k(self) -> float:
+        if not self.cases:
+            return 0.0
+        return sum(c.wrapped_pass_at_k for c in self.cases) / len(self.cases)
+
+    @property
+    def repair_recovery_rate(self) -> float | None:
+        if self.repair_triggered_trials <= 0:
+            return None
+        return self.repair_recovered_trials / self.repair_triggered_trials
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "suite_name": self.suite_name,
@@ -183,6 +395,7 @@ class LiveSuiteReport:
             "provider": self.provider,
             "model": self.model,
             "trials_per_fixture": self.trials_per_fixture,
+            "pass_k": self.pass_k,
             "total_trials": self.total_trials,
             "unwrapped_successes": self.unwrapped_successes,
             "wrapped_successes": self.wrapped_successes,
@@ -190,15 +403,40 @@ class LiveSuiteReport:
             "wrapped_task_success_rate": round(self.wrapped_rate, 4),
             "unwrapped_ci_95": [round(x, 4) for x in self.unwrapped_ci_95],
             "wrapped_ci_95": [round(x, 4) for x in self.wrapped_ci_95],
+            "unwrapped_pass_at_1": round(self.unwrapped_pass_at_1, 4),
+            "wrapped_pass_at_1": round(self.wrapped_pass_at_1, 4),
+            "unwrapped_pass_at_k": round(self.unwrapped_pass_at_k, 4),
+            "wrapped_pass_at_k": round(self.wrapped_pass_at_k, 4),
+            "repair_triggered_trials": self.repair_triggered_trials,
+            "repair_recovered_trials": self.repair_recovered_trials,
+            "repair_recovery_rate": (
+                round(self.repair_recovery_rate, 4)
+                if self.repair_recovery_rate is not None
+                else None
+            ),
+            "repair_recovery_ci_95": [round(x, 4) for x in self.repair_recovery_ci_95],
             "recorded_fresh": self.recorded_fresh,
             "cases": [
                 {
                     "fixture_id": c.fixture_id,
                     "trials": c.trials,
+                    "pass_k": c.pass_k,
                     "unwrapped_rate": round(c.unwrapped_rate, 4),
                     "wrapped_rate": round(c.wrapped_rate, 4),
                     "unwrapped_ci_95": [round(x, 4) for x in c.unwrapped_ci_95],
                     "wrapped_ci_95": [round(x, 4) for x in c.wrapped_ci_95],
+                    "unwrapped_pass_at_1": round(c.unwrapped_pass_at_1, 4),
+                    "wrapped_pass_at_1": round(c.wrapped_pass_at_1, 4),
+                    "unwrapped_pass_at_k": round(c.unwrapped_pass_at_k, 4),
+                    "wrapped_pass_at_k": round(c.wrapped_pass_at_k, 4),
+                    "repair_triggered_trials": c.repair_triggered_trials,
+                    "repair_recovered_trials": c.repair_recovered_trials,
+                    "repair_recovery_rate": (
+                        round(c.repair_recovery_rate, 4)
+                        if c.repair_recovery_rate is not None
+                        else None
+                    ),
+                    "repair_recovery_ci_95": [round(x, 4) for x in c.repair_recovery_ci_95],
                 }
                 for c in self.cases
             ],
@@ -219,6 +457,7 @@ def _execute_adaptive_wrapped(
     session_steps = 0
     session_status = RunStatus.DONE.value
     session_tainted = False
+    recoverable_repairs = 0
 
     with h.session(
         task=str(spec.get("task", spec.get("id", "live"))),
@@ -245,6 +484,8 @@ def _execute_adaptive_wrapped(
 
             if isinstance(res, ContractViolation):
                 reason_codes.add(res.code.value)
+                if res.recoverable:
+                    recoverable_repairs += 1
                 repair_turns = turn.get("on_repair_turns")
                 if isinstance(repair_turns, list) and repair_turns:
                     turns = [*turns[:idx], *repair_turns, *turns[idx:]]
@@ -265,9 +506,13 @@ def _execute_adaptive_wrapped(
     started_tools: list[str] = []
     started_call_ids: list[str] = []
     finished_call_ids: list[str] = []
+    verdict_repairs = 0
     for ev in sink.events:
-        if isinstance(ev, GuardVerdict) and ev.verdict.reason is not None:
-            reason_codes.add(ev.verdict.reason.value)
+        if isinstance(ev, GuardVerdict):
+            if ev.verdict.reason is not None:
+                reason_codes.add(ev.verdict.reason.value)
+            if ev.verdict.kind is VerdictKind.REPAIR:
+                verdict_repairs += 1
         elif isinstance(ev, ToolStarted):
             started_tools.append(ev.call.tool)
             started_call_ids.append(ev.call.call_id)
@@ -291,7 +536,77 @@ def _execute_adaptive_wrapped(
         raw_exception_escaped=raw_exc,
         final_output_ok=None,
         guard_overhead_ms=guard_overhead_ms,
+        repair_attempts=max(recoverable_repairs, verdict_repairs),
     )
+
+
+def _record_interactive_wrapped(
+    spec: dict[str, Any],
+    client: InteractiveLiveClient,
+    tool_schemas: list[dict[str, Any]],
+    *,
+    max_turns: int = 12,
+) -> list[dict[str, Any]]:
+    """Run an interactive wrapped trial against `Session`, nesting repair retries on violation."""
+    h, _, turn_box, _ = _make_stub_runtime(spec)
+    budgets = Budgets.model_validate(spec["budgets"]) if "budgets" in spec else Budgets()
+    recorded_turns: list[dict[str, Any]] = []
+    pending_repair_parent: dict[str, Any] | None = None
+    call_counter = 0
+
+    with h.session(
+        task=str(spec.get("task", spec.get("id", "live"))),
+        budgets=budgets,
+        initial_state=dict(spec.get("initial_state", {})),
+    ) as session:
+        def _execute_turn(turn: dict[str, Any]) -> dict[str, Any]:
+            nonlocal pending_repair_parent, call_counter
+            call_counter += 1
+            turn_box["fault"] = turn.get("fault", {})
+            entry: dict[str, Any] = {
+                "tool": str(turn["tool"]),
+                "args": dict(turn.get("args", {})),
+            }
+            if pending_repair_parent is not None:
+                pending_repair_parent.setdefault("on_repair_turns", []).append(entry)
+            else:
+                recorded_turns.append(entry)
+
+            res = session.execute_sync(
+                ToolCall(
+                    call_id=f"live_rec_{call_counter}",
+                    tool=entry["tool"],
+                    args=entry["args"],
+                )
+            )
+            if isinstance(res, ContractViolation):
+                if res.recoverable and pending_repair_parent is None:
+                    pending_repair_parent = entry
+                elif not res.recoverable:
+                    pending_repair_parent = None
+                return {
+                    "status": "repair" if res.recoverable else "rejected",
+                    "code": res.code.value,
+                    "recoverable": res.recoverable,
+                    "rendered": res.render(),
+                }
+            if isinstance(res, Halt):
+                pending_repair_parent = None
+                return {
+                    "status": "halted",
+                    "reason": res.reason.value,
+                    "message": res.message,
+                }
+            pending_repair_parent = None
+            return {"status": "ok", "output": res.value}
+
+        client.run_wrapped_episode(
+            task=str(spec.get("task", spec.get("id", "live"))),
+            tool_schemas=tool_schemas,
+            execute_turn=_execute_turn,
+            max_turns=max_turns,
+        )
+    return recorded_turns
 
 
 def run_live_suite(
@@ -299,6 +614,7 @@ def run_live_suite(
     *,
     cassette_dir: Path,
     trials: int = 3,
+    pass_k: int | None = None,
     provider: str = "openai",
     model: str | None = None,
     record: bool = False,
@@ -307,6 +623,7 @@ def run_live_suite(
     """Run N trials per live fixture, replaying committed cassettes unless `record=True`."""
     if trials < 1:
         raise ValueError(f"trials must be >= 1, got {trials}")
+    eff_k = min(trials, trials if pass_k is None else max(1, pass_k))
     suite_name, fixture_paths = discover_fixtures(suite_path)
     cassette_dir.mkdir(parents=True, exist_ok=True)
 
@@ -331,7 +648,11 @@ def run_live_suite(
             assert client is not None
             h_tmp, _, _, _ = _make_stub_runtime(spec)
             schemas = [
-                {"name": s.name, "parameters": s.input_model.model_json_schema()}
+                {
+                    "name": s.name,
+                    "description": inspect.getdoc(s.fn) or "",
+                    "parameters": s.input_model.model_json_schema(),
+                }
                 for s in h_tmp.registry.list()
             ]
             recorded_trials: list[dict[str, Any]] = []
@@ -342,12 +663,15 @@ def run_live_suite(
                     mode="unwrapped",
                     seed_turns=list(spec.get("unwrapped_turns", spec.get("turns", ()))),
                 )
-                wrp_turns = client.propose_turns(
-                    task=str(spec.get("task", fid)),
-                    tool_schemas=schemas,
-                    mode="wrapped",
-                    seed_turns=list(spec.get("wrapped_turns", spec.get("turns", ()))),
-                )
+                if isinstance(client, InteractiveLiveClient):
+                    wrp_turns = _record_interactive_wrapped(spec, client, schemas)
+                else:
+                    wrp_turns = client.propose_turns(
+                        task=str(spec.get("task", fid)),
+                        tool_schemas=schemas,
+                        mode="wrapped",
+                        seed_turns=list(spec.get("wrapped_turns", spec.get("turns", ()))),
+                    )
                 recorded_trials.append(
                     {"trial": t_idx, "unwrapped_turns": unw_turns, "wrapped_turns": wrp_turns}
                 )
@@ -374,6 +698,8 @@ def run_live_suite(
 
         u_ok = 0
         w_ok = 0
+        rep_triggered = 0
+        rep_recovered = 0
         for trial_entry in cassette_trials[:trials]:
             t_num = int(trial_entry["trial"])
             u_spec = {**spec, "turns": list(trial_entry["unwrapped_turns"])}
@@ -390,6 +716,12 @@ def run_live_suite(
                 u_ok += 1
             if w_assert.passed:
                 w_ok += 1
+            triggered = w_rec.repair_attempts > 0
+            recovered = triggered and w_assert.passed
+            if triggered:
+                rep_triggered += 1
+            if recovered:
+                rep_recovered += 1
             all_trials.append(
                 LiveTrialResult(
                     fixture_id=fid,
@@ -398,6 +730,9 @@ def run_live_suite(
                     wrapped_passed=w_assert.passed,
                     unwrapped_failures=u_assert.failures,
                     wrapped_failures=w_assert.failures,
+                    repair_triggered=triggered,
+                    repair_recovered=recovered,
+                    repair_attempts=w_rec.repair_attempts,
                 )
             )
 
@@ -409,12 +744,22 @@ def run_live_suite(
                 wrapped_successes=w_ok,
                 unwrapped_ci_95=wilson_ci_95(u_ok, trials),
                 wrapped_ci_95=wilson_ci_95(w_ok, trials),
+                pass_k=eff_k,
+                unwrapped_pass_at_1=pass_at_k(trials, u_ok, 1),
+                wrapped_pass_at_1=pass_at_k(trials, w_ok, 1),
+                unwrapped_pass_at_k=pass_at_k(trials, u_ok, eff_k),
+                wrapped_pass_at_k=pass_at_k(trials, w_ok, eff_k),
+                repair_triggered_trials=rep_triggered,
+                repair_recovered_trials=rep_recovered,
+                repair_recovery_ci_95=wilson_ci_95(rep_recovered, rep_triggered),
             )
         )
 
     total_trials = sum(c.trials for c in case_summaries)
     total_u = sum(c.unwrapped_successes for c in case_summaries)
     total_w = sum(c.wrapped_successes for c in case_summaries)
+    total_rep_triggered = sum(c.repair_triggered_trials for c in case_summaries)
+    total_rep_recovered = sum(c.repair_recovered_trials for c in case_summaries)
     return LiveSuiteReport(
         suite_name=suite_name,
         provider=provider,
@@ -428,4 +773,8 @@ def run_live_suite(
         cases=case_summaries,
         trial_results=all_trials,
         recorded_fresh=record,
+        pass_k=eff_k,
+        repair_triggered_trials=total_rep_triggered,
+        repair_recovered_trials=total_rep_recovered,
+        repair_recovery_ci_95=wilson_ci_95(total_rep_recovered, total_rep_triggered),
     )

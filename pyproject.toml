@@ -62,6 +62,9 @@ all = [
 ]
 dev = ["pytest>=8", "ruff", "mypy", "types-PyYAML"]
 
+[dependency-groups]
+dev = ["pytest>=8", "ruff", "mypy", "types-PyYAML"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/harness", "evals"]
 

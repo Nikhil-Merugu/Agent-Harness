@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import sqlite3
 import sys
+import types
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -110,6 +112,66 @@ async def test_sql_connector_guards_ddl_dml_appends_limit_500_and_taints(tmp_pat
     # Missing duckdb extra gives explicit installation guidance
     with pytest.raises(RuntimeError, match="agent-harness\\[mcp-data\\]"):
         DuckDBSqlBackend(tmp_path / "missing.duckdb").list_schema()
+
+
+def test_sql_limit_strips_trailing_comments_and_blocks_duckdb_external_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Trailing comments/semicolons cannot hide or forge LIMIT
+    assert enforce_sql_limit("SELECT * FROM orders -- note") == "SELECT * FROM orders LIMIT 500"
+    assert (
+        enforce_sql_limit("SELECT * FROM orders -- LIMIT 1")
+        == "SELECT * FROM orders LIMIT 500"
+    )
+    assert (
+        enforce_sql_limit("SELECT * FROM orders; -- trailing\n")
+        == "SELECT * FROM orders LIMIT 500"
+    )
+    assert (
+        enforce_sql_limit("SELECT * FROM orders /* LIMIT 1 */")
+        == "SELECT * FROM orders LIMIT 500"
+    )
+    assert (
+        enforce_sql_limit("SELECT '-- keep' FROM orders")
+        == "SELECT '-- keep' FROM orders LIMIT 500"
+    )
+    assert enforce_sql_limit("SELECT id FROM users LIMIT 1 -- keep") == "SELECT id FROM users LIMIT 1"
+
+    # DuckDB file/external reader table functions are rejected by validate_readonly_sql
+    for bad_query in (
+        "SELECT * FROM read_csv_auto('/etc/passwd')",
+        "SELECT * FROM read_text('/etc/shadow')",
+        "SELECT * FROM read_parquet('secret.parquet')",
+        "SELECT * FROM glob('/*')",
+        "SELECT * FROM sqlite_scan('/tmp/other.db', 'users')",
+    ):
+        err = validate_readonly_sql(bad_query)
+        assert err is not None
+
+    # DuckDBSqlBackend disables external access on every query connection
+    executed: list[str] = []
+
+    class _FakeCursor:
+        description = (("ok",),)
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            return [(1,)]
+
+    class _FakeDuckConn:
+        def execute(self, sql: str) -> _FakeCursor:
+            executed.append(sql)
+            return _FakeCursor()
+
+        def close(self) -> None:
+            pass
+
+    fake_duck = types.SimpleNamespace(connect=lambda *_a, **_kw: _FakeDuckConn())
+    monkeypatch.setitem(sys.modules, "duckdb", fake_duck)
+    cols, rows = DuckDBSqlBackend(tmp_path / "ro.duckdb").execute_readonly("SELECT 1 AS ok")
+    assert cols == ["ok"]
+    assert rows == [[1]]
+    assert executed[0] == "SET enable_external_access = false"
+    assert executed[1] == "SELECT 1 AS ok"
 
 
 @pytest.mark.anyio

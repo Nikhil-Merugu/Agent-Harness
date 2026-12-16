@@ -165,7 +165,9 @@ class WorkspaceDatasetManager:
         loader = "read_csv_auto" if fmt == "csv" else "read_parquet"
         conn = duckdb.connect(str(self.duckdb_path))
         try:
-            conn.execute(f'CREATE OR REPLACE VIEW "{table_name}" AS SELECT * FROM {loader}(\'{escaped}\')')
+            conn.execute(
+                f'CREATE OR REPLACE TABLE "{table_name}" AS SELECT * FROM {loader}(\'{escaped}\')'
+            )
             cnt_row = conn.execute(f'SELECT COUNT(*) FROM "{table_name}"').fetchone()
             row_count = int(cnt_row[0]) if cnt_row else 0
         finally:

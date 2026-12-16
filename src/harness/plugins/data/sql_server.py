@@ -40,7 +40,37 @@ FORBIDDEN_SQL_KEYWORDS = frozenset(
     }
 )
 _ALLOWED_LEADING = frozenset({"SELECT", "WITH", "EXPLAIN"})
+FORBIDDEN_SQL_FUNCTIONS = frozenset(
+    {
+        "READ_CSV",
+        "READ_CSV_AUTO",
+        "READ_PARQUET",
+        "READ_JSON",
+        "READ_JSON_AUTO",
+        "READ_JSON_OBJECTS",
+        "READ_NDJSON",
+        "READ_NDJSON_AUTO",
+        "READ_NDJSON_OBJECTS",
+        "READ_TEXT",
+        "READ_BLOB",
+        "PARQUET_SCAN",
+        "CSV_SCAN",
+        "JSON_SCAN",
+        "GLOB",
+        "LS",
+        "SQLITE_SCAN",
+        "SQLITE_ATTACH",
+        "POSTGRES_SCAN",
+        "MYSQL_SCAN",
+        "ICEBERG_SCAN",
+        "DELTA_SCAN",
+        "HTTP_GET",
+        "LOAD_EXTENSION",
+        "INSTALL_EXTENSION",
+    }
+)
 _TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_CALL_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(")
 _LIMIT_TAIL_RE = re.compile(r"\bLIMIT\s+\d+(?:\s+OFFSET\s+\d+)?\s*$", re.IGNORECASE)
 
 
@@ -133,7 +163,48 @@ def _sqlglot_validate(sql: str) -> str | None:
     for node in root.walk():
         if forbidden_nodes and isinstance(node, forbidden_nodes):
             return f"Forbidden SQL AST node detected: {type(node).__name__}"
+        if isinstance(node, exp.Func):
+            fn_name = str(getattr(node, "name", "") or node.sql_name()).upper()
+            if fn_name in FORBIDDEN_SQL_FUNCTIONS:
+                return f"Forbidden external-access SQL function detected: {fn_name}"
     return None
+
+
+def _strip_trailing_sql_trivia(sql: str) -> str:
+    """Strip trailing whitespace, SQL comments (`--`, `/* */`), and semicolons safely."""
+    last_code_end = 0
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            while i < n and sql[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            end = sql.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            while i < n:
+                if sql[i] == quote:
+                    if i + 1 < n and sql[i + 1] == quote:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            last_code_end = i
+            continue
+        if ch == ";":
+            i += 1
+            continue
+        if not ch.isspace():
+            last_code_end = i + 1
+        i += 1
+    return sql[:last_code_end]
 
 
 def validate_readonly_sql(sql: str) -> str | None:
@@ -157,6 +228,11 @@ def validate_readonly_sql(sql: str) -> str | None:
         if tok in FORBIDDEN_SQL_KEYWORDS:
             return f"Forbidden DDL/DML SQL keyword detected: {tok}"
 
+    for fn_name in _CALL_RE.findall(stripped):
+        upper_fn = fn_name.upper()
+        if upper_fn in FORBIDDEN_SQL_FUNCTIONS:
+            return f"Forbidden external-access SQL function detected: {upper_fn}"
+
     ast_err = _sqlglot_validate(sql)
     if ast_err is not None:
         return ast_err
@@ -164,8 +240,8 @@ def validate_readonly_sql(sql: str) -> str | None:
 
 
 def enforce_sql_limit(sql: str, *, default_limit: int = DEFAULT_SQL_LIMIT) -> str:
-    """Strip trailing semicolons and auto-append `LIMIT 500` when absent."""
-    clean = sql.strip().rstrip(";").strip()
+    """Strip trailing comments/semicolons and auto-append `LIMIT 500` when absent."""
+    clean = _strip_trailing_sql_trivia(sql)
     if _LIMIT_TAIL_RE.search(clean):
         return clean
     return f"{clean} LIMIT {default_limit}"
@@ -250,6 +326,7 @@ class DuckDBSqlBackend:
         ro = self._read_only and self._db_path != ":memory:"
         conn = duckdb.connect(self._db_path, read_only=ro)
         try:
+            conn.execute("SET enable_external_access = false")
             cur = conn.execute(sql)
             cols = [str(desc[0]) for desc in (cur.description or ())]
             rows = [list(row) for row in cur.fetchall()]

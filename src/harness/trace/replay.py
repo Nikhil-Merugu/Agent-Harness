@@ -19,6 +19,7 @@ from harness.trace.events import (
     ModelProposed,
     RunFinished,
     RunStarted,
+    TaintDeclassified,
     ToolFinished,
     ToolStarted,
 )
@@ -69,6 +70,24 @@ def _clone_event_with_seq(
     return emitted
 
 
+def _apply_declassification_state(
+    ev: TaintDeclassified,
+    *,
+    is_tainted: bool,
+    declassified_tools: set[str],
+    declassified_call_ids: set[str],
+) -> bool:
+    if ev.scope == "session":
+        declassified_tools.clear()
+        declassified_call_ids.clear()
+        return False
+    if ev.scope == "tool":
+        declassified_tools.update(ev.allowed_tools)
+    elif ev.scope == "call":
+        declassified_call_ids.update(ev.allowed_call_ids)
+    return is_tainted
+
+
 class TraceReplayEngine:
     """Rebuilds state at `--from-step N` via `apply_diff` without re-running prior tools."""
 
@@ -101,6 +120,8 @@ class TraceReplayEngine:
         per_tool_calls: dict[str, int] = {}
         cycle_counts: dict[str, int] = {}
         is_tainted = False
+        declassified_tools: set[str] = set()
+        declassified_call_ids: set[str] = set()
         total_tokens = 0
         tool_calls = 0
 
@@ -139,6 +160,13 @@ class TraceReplayEngine:
         for step_num in range(min(from_step, max_step + 1)):
             for ev in step_events.get(step_num, ()):
                 _clone_event_with_seq(tracer, mem_sink, sink, ev)
+                if isinstance(ev, TaintDeclassified):
+                    is_tainted = _apply_declassification_state(
+                        ev,
+                        is_tainted=is_tainted,
+                        declassified_tools=declassified_tools,
+                        declassified_call_ids=declassified_call_ids,
+                    )
 
             started = started_by_step.get(step_num)
             finished = finished_by_step.get(step_num)
@@ -205,6 +233,8 @@ class TraceReplayEngine:
                 "budgets": first.budgets.model_dump(mode="json"),
                 "is_tainted": is_tainted,
                 "taint_sources": ["trace_replay"] if is_tainted else [],
+                "declassified_tools": sorted(declassified_tools),
+                "declassified_call_ids": sorted(declassified_call_ids),
                 "cycle_counts": cycle_counts,
                 "breaker": breaker_state,
                 "next_seq": tracer.seq,
@@ -225,6 +255,18 @@ class TraceReplayEngine:
             live_sink.events.clear()
 
             for step_num in range(from_step, max_step + 1):
+                for ev in step_events.get(step_num, ()):
+                    if isinstance(ev, TaintDeclassified):
+                        if ev.scope == "session":
+                            session._is_tainted = False
+                            session._taint_sources = []
+                            session._declassified_tools.clear()
+                            session._declassified_call_ids.clear()
+                        elif ev.scope == "tool":
+                            session._declassified_tools.update(ev.allowed_tools)
+                        elif ev.scope == "call":
+                            session._declassified_call_ids.update(ev.allowed_call_ids)
+                        _clone_event_with_seq(tracer, mem_sink, sink, ev)
                 started = started_by_step.get(step_num)
                 if started is None:
                     continue
@@ -246,9 +288,9 @@ class TraceReplayEngine:
                         is_tainted=session.is_tainted,
                     )
                 )
-
-            for ev in live_sink.events:
-                _clone_event_with_seq(tracer, mem_sink, sink, ev)
+                for lev in live_sink.events:
+                    _clone_event_with_seq(tracer, mem_sink, sink, lev)
+                live_sink.events.clear()
 
             if session.status is RunStatus.RUNNING:
                 fin_ev = session.finish()
@@ -259,6 +301,13 @@ class TraceReplayEngine:
             for step_num in range(from_step, max_step + 1):
                 for ev in step_events.get(step_num, ()):
                     _clone_event_with_seq(tracer, mem_sink, sink, ev)
+                    if isinstance(ev, TaintDeclassified):
+                        is_tainted = _apply_declassification_state(
+                            ev,
+                            is_tainted=is_tainted,
+                            declassified_tools=declassified_tools,
+                            declassified_call_ids=declassified_call_ids,
+                        )
                 started = started_by_step.get(step_num)
                 finished = finished_by_step.get(step_num)
                 if started is not None and finished is not None:

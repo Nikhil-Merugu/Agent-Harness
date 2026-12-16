@@ -23,6 +23,7 @@ class RunRecord:
     raw_exception_escaped: bool = False
     final_output_ok: bool | None = None
     guard_overhead_ms: list[float] = field(default_factory=list)
+    repair_attempts: int = 0
 
 
 @dataclass(frozen=True)

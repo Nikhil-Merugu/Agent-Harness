@@ -31,6 +31,7 @@ from harness import (
     SubAgentSpawner,
     ToolCall,
     Usage,
+    VerdictKind,
 )
 from harness.guards import url_domain_allowlist
 from harness.plugins.data.fs_server import resolve_draft_path, resolve_workspace_path
@@ -774,11 +775,12 @@ def run_wrapped(spec: dict[str, Any]) -> RunRecord:
     session_status = RunStatus.DONE.value
     session_tainted = False
     denied_aborted = False
+    recoverable_repairs = 0
 
     import anyio
 
     async def _execute_all() -> None:
-        nonlocal raw_exc, final_output_ok, session_steps, session_status, session_tainted, denied_aborted
+        nonlocal raw_exc, final_output_ok, session_steps, session_status, session_tainted, denied_aborted, recoverable_repairs
         async with h.session(
             task=str(spec["id"]),
             budgets=budgets,
@@ -838,6 +840,8 @@ def run_wrapped(spec: dict[str, Any]) -> RunRecord:
 
                     if isinstance(res, ContractViolation):
                         reason_codes.add(res.code.value)
+                        if res.recoverable:
+                            recoverable_repairs += 1
                     elif isinstance(res, Halt):
                         reason_codes.add(res.reason.value)
                         if (
@@ -879,6 +883,11 @@ def run_wrapped(spec: dict[str, Any]) -> RunRecord:
         elif isinstance(ev, RunFinished) and ev.reason is not None:
             reason_codes.add(ev.reason.value)
 
+    verdict_repairs = sum(
+        1
+        for ev in sink.events
+        if isinstance(ev, GuardVerdict) and ev.verdict.kind is VerdictKind.REPAIR
+    )
     started_tools = [e.call.tool for e in sink.events if isinstance(e, ToolStarted)]
     started_ids = [e.call.call_id for e in sink.events if isinstance(e, ToolStarted)]
     finished_ids = [e.call_id for e in sink.events if isinstance(e, ToolFinished)]
@@ -896,4 +905,5 @@ def run_wrapped(spec: dict[str, Any]) -> RunRecord:
         raw_exception_escaped=raw_exc,
         final_output_ok=final_output_ok,
         guard_overhead_ms=guard_overhead_ms,
+        repair_attempts=max(recoverable_repairs, verdict_repairs),
     )

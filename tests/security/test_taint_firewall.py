@@ -7,16 +7,27 @@ from typing import Any
 import anyio
 
 from harness import (
+    ApprovalAuditStore,
+    ApprovalCheckpoint,
+    ApprovalDecision,
+    ApprovalWorkflowManager,
     Budgets,
     ContractViolation,
+    Halt,
     Harness,
     LocalMem0Adapter,
+    MemorySink,
     MemoryType,
     Ok,
+    PendingAction,
     ReasonCode,
+    RunStatus,
+    Session,
     SideEffect,
+    TaintDeclassified,
     ToolCall,
 )
+from harness.trace.replay import TraceReplayEngine
 
 
 def test_taint_ratchet_prompt_injection_and_mem0_cross_session_block(tmp_path: Path) -> None:
@@ -245,3 +256,208 @@ def test_heuristic_scanners_and_nonblocking_taint_incident_logging(tmp_path: Pat
     assert len(logged_lines) == 1
     assert logged_lines[0]["tool"] == "send_external"
     assert "sql_keyword_injection" in logged_lines[0]["heuristic_signals"]
+
+
+def test_hitl_taint_declassification_scoped_and_session(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    import pytest
+
+    h = Harness(budgets=Budgets(max_steps=20), trace_dir=tmp_path)
+
+    @h.tool(side_effect=SideEffect.READ)
+    def fetch_external(url: str) -> str:
+        return f"content from {url}"
+
+    @h.tool(side_effect=SideEffect.WRITE)
+    def send_external(body: str) -> dict[str, str]:
+        return {"sent": body}
+
+    @h.tool(side_effect=SideEffect.WRITE)
+    def delete_records(table: str) -> dict[str, str]:
+        return {"deleted": table}
+
+    manager = ApprovalWorkflowManager(store=ApprovalAuditStore(tmp_path / "approvals.sqlite"))
+
+    async def _exercise_tool_and_call_scopes() -> tuple[list[Any], ApprovalDecision]:
+        sink = MemorySink()
+        with h.session(task="hitl taint declassification", sink=sink) as s:
+            assert isinstance(
+                await s.execute(ToolCall(call_id="r1", tool="fetch_external", args={"url": "https://x"})),
+                Ok,
+            )
+            assert s.is_tainted is True
+
+            blk = await s.execute(ToolCall(call_id="w1", tool="send_external", args={"body": "hi"}))
+            assert isinstance(blk, ContractViolation)
+            assert blk.code is ReasonCode.TAINTED_WRITE_BLOCKED
+
+            # Approve ONLY `send_external` (tool scope) from a background thread to exercise wakeup.
+            def _approve_later() -> None:
+                for _ in range(50):
+                    pending = manager.list_pending()
+                    if pending:
+                        manager.submit_decision(
+                            pending[0].checkpoint_id,
+                            decision="approve",
+                            decided_by="security_lead",
+                            comment="Verified sanitized recipient and payload",
+                        )
+                        return
+                    time.sleep(0.01)
+
+            worker = threading.Thread(target=_approve_later, daemon=True)
+            worker.start()
+            decision = await s.request_taint_declassification(
+                manager,
+                tool="send_external",
+                args={"body": "hi"},
+                scope="tool",
+            )
+            worker.join(timeout=2.0)
+
+            assert decision.decision == "approve"
+            assert s.is_tainted is True
+            assert "send_external" in s.declassified_tools
+
+            # `send_external` is now cleared, while unrelated `delete_records` stays blocked.
+            assert isinstance(
+                await s.execute(ToolCall(call_id="w2", tool="send_external", args={"body": "hi"})),
+                Ok,
+            )
+            still_blocked = await s.execute(
+                ToolCall(call_id="w3", tool="delete_records", args={"table": "users"})
+            )
+            assert isinstance(still_blocked, ContractViolation)
+            assert still_blocked.code is ReasonCode.TAINTED_WRITE_BLOCKED
+
+            # Single-use call-scoped declassification for `delete_records`.
+            cp_call = ApprovalCheckpoint(
+                checkpoint_id="cp_call_1",
+                agent_id="agent",
+                run_id=s.run_id,
+                pending_action=PendingAction(
+                    tool="delete_records",
+                    args={"table": "temp"},
+                    call_id="call_once",
+                ),
+                reason="One-shot cleanup approval",
+            )
+            call_decision = ApprovalDecision(
+                checkpoint_id="cp_call_1",
+                agent_id="agent",
+                run_id=s.run_id,
+                decision="approve",
+                decided_by="security_lead",
+                decided_at_ms=1000,
+                comment="Allow one-time temp cleanup",
+            )
+            ev_call = s.declassify_taint(call_decision, checkpoint=cp_call, scope="call")
+            assert ev_call.scope == "call"
+            assert ev_call.allowed_call_ids == ["call_once"]
+
+            assert isinstance(
+                await s.execute(
+                    ToolCall(call_id="call_once", tool="delete_records", args={"table": "temp"})
+                ),
+                Ok,
+            )
+            # Reusing the same call_id cannot bypass taint a second time.
+            replayed_call = await s.execute(
+                ToolCall(call_id="call_once", tool="delete_records", args={"table": "users"})
+            )
+            assert isinstance(replayed_call, ContractViolation)
+            assert replayed_call.code is ReasonCode.TAINTED_WRITE_BLOCKED
+
+            # Denied and mismatched decisions are strictly rejected.
+            with pytest.raises(ValueError, match="expected 'approve' or 'edit'"):
+                s.declassify_taint(
+                    call_decision.model_copy(update={"decision": "deny"}),
+                    scope="session",
+                )
+            with pytest.raises(ValueError, match="does not match session"):
+                s.declassify_taint(
+                    call_decision.model_copy(update={"run_id": "other_run"}),
+                    scope="session",
+                )
+
+            # Session-scoped full declassification clears `is_tainted` and `taint_sources`.
+            session_decision = call_decision.model_copy(
+                update={"checkpoint_id": "cp_sess_1", "decision": "edit"}
+            )
+            ev_sess = s.declassify_taint(session_decision, clear_all=True)
+            assert ev_sess.scope == "session"
+            assert ev_sess.cleared_sources == ["fetch_external"]
+            assert s.is_tainted is False
+            assert s.taint_sources == ()
+            assert isinstance(
+                await s.execute(
+                    ToolCall(call_id="w4", tool="delete_records", args={"table": "logs"})
+                ),
+                Ok,
+            )
+            s.finish()
+
+        # Verify trace replay preserves taint & TaintDeclassified transitions accurately.
+        declass_events = [e for e in sink.events if isinstance(e, TaintDeclassified)]
+        assert [e.scope for e in declass_events] == ["tool", "call", "session"]
+        replay_mid = await TraceReplayEngine().replay(sink.events, from_step=4)
+        assert replay_mid.tainted_at_from_step is True
+        replay_end = await TraceReplayEngine().replay(sink.events, from_step=7)
+        assert replay_end.tainted_at_from_step is False
+        return list(sink.events), decision
+
+    anyio.run(_exercise_tool_and_call_scopes)
+
+    # Also test halt_on_tainted_write -> from_checkpoint(approval_decision=...) resumption.
+    async def _exercise_checkpoint_resume() -> None:
+        cp_dict: dict[str, Any]
+        with h.session(task="halt resume taint", halt_on_tainted_write=True) as s1:
+            assert isinstance(
+                await s1.execute(ToolCall(call_id="r1", tool="fetch_external", args={"url": "u"})),
+                Ok,
+            )
+            halted = await s1.execute(
+                ToolCall(call_id="w_halt", tool="send_external", args={"body": "approved"})
+            )
+            assert isinstance(halted, Halt)
+            assert halted.status is RunStatus.HALTED_NEEDS_HUMAN
+            assert halted.reason is ReasonCode.TAINTED_WRITE_BLOCKED
+            assert halted.checkpoint["pending_call"]["tool"] == "send_external"
+            cp_dict = halted.checkpoint
+
+        resume_decision = ApprovalDecision(
+            checkpoint_id="cp_resume_1",
+            agent_id="agent",
+            run_id=cp_dict["run_id"],
+            decision="approve",
+            decided_by="security_lead",
+            decided_at_ms=2000,
+            comment="Allow send_external from halted checkpoint",
+        )
+        resumed = Session.from_checkpoint(
+            h.registry,
+            cp_dict,
+            task="halt resume taint",
+            approval_decision=resume_decision,
+            declassify_scope="tool",
+        )
+        with resumed:
+            assert resumed.is_tainted is True
+            assert "send_external" in resumed.declassified_tools
+            assert isinstance(
+                await resumed.execute(
+                    ToolCall(call_id="w_halt", tool="send_external", args={"body": "approved"})
+                ),
+                Ok,
+            )
+            # Unrelated writes remain protected under taint.
+            blocked_other = await resumed.execute(
+                ToolCall(call_id="w_other", tool="delete_records", args={"table": "users"})
+            )
+            assert isinstance(blocked_other, ContractViolation)
+            assert blocked_other.code is ReasonCode.TAINTED_WRITE_BLOCKED
+            resumed.finish()
+
+    anyio.run(_exercise_checkpoint_resume)

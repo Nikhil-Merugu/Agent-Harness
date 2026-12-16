@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import re
 from pathlib import Path
 from typing import Any
 
@@ -13,13 +14,17 @@ from harness.core.models import Budgets, ContractViolation, ReasonCode, SideEffe
 from harness.core.session import Harness
 
 _DEFAULT_MAX_FILE_BYTES = 131_072
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 
 def resolve_workspace_path(workspace_root: str | Path, rel_path: str) -> Path:
     """Resolve `rel_path` strictly inside `workspace_root`, blocking `../` and absolute escapes."""
     if "\x00" in rel_path:
         raise ValueError("Null bytes are not permitted in workspace paths")
-    raw_p = Path(rel_path)
+    normalized = rel_path.replace("\\", "/")
+    if normalized.startswith(("//", "/")) or _WIN_DRIVE_RE.match(normalized):
+        raise ValueError(f"Absolute paths are forbidden: {rel_path!r}")
+    raw_p = Path(normalized)
     if raw_p.is_absolute():
         raise ValueError(f"Absolute paths are forbidden: {rel_path!r}")
     root = Path(workspace_root).resolve()

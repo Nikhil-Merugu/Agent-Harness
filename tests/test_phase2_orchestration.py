@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -480,3 +482,64 @@ def test_studio_a2a_well_known_and_approvals_endpoints(tmp_path: Path) -> None:
         await ctrl.aclose()
 
     anyio.run(_run)
+
+
+def test_hitl_submit_decision_from_worker_and_external_threads(tmp_path: Path) -> None:
+    mgr = ApprovalWorkflowManager(db_path=tmp_path / "approvals_threads.db")
+
+    async def _run() -> None:
+        # 1. Worker thread via anyio.to_thread.run_sync (matches Studio FastAPI/HTTP path)
+        cp1 = await mgr.create_checkpoint(
+            agent_id="worker_agent",
+            run_id="run_worker_1",
+            tool="send_email",
+            args={"to": "ops@corp.test"},
+            reason="Worker thread wakeup check",
+            deadline_ms=2_000,
+        )
+
+        async def _submit_in_anyio_worker() -> None:
+            await anyio.sleep(0.02)
+            await anyio.to_thread.run_sync(
+                lambda: mgr.submit_decision(
+                    cp1.checkpoint_id,
+                    decision="approve",
+                    decided_by="worker_thread",
+                )
+            )
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_submit_in_anyio_worker)
+            dec1 = await mgr.wait_for_decision(cp1)
+
+        assert dec1.decision == "approve"
+        assert dec1.decided_by == "worker_thread"
+
+        # 2. Arbitrary external threading.Thread (outside AnyIO worker pool)
+        cp2 = await mgr.create_checkpoint(
+            agent_id="worker_agent",
+            run_id="run_thread_2",
+            tool="refund",
+            args={"amount": 50},
+            reason="Raw thread wakeup check",
+            deadline_ms=2_000,
+        )
+
+        def _raw_thread_submit() -> None:
+            time.sleep(0.02)
+            mgr.submit_decision(
+                cp2.checkpoint_id,
+                decision="deny",
+                decided_by="raw_thread",
+            )
+
+        t = threading.Thread(target=_raw_thread_submit, daemon=True)
+        t.start()
+        dec2 = await mgr.wait_for_decision(cp2)
+        t.join(timeout=1.0)
+
+        assert dec2.decision == "deny"
+        assert dec2.decided_by == "raw_thread"
+
+    anyio.run(_run)
+    mgr.store.close()

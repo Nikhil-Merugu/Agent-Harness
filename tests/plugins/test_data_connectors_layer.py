@@ -16,6 +16,7 @@ from harness import (
     build_fs_harness,
     build_sql_harness,
 )
+from harness.plugins.data.fs_server import resolve_workspace_path
 
 
 def test_sql_mcp_blocks_ddl_dml_appends_limit_500_and_caps_bytes(tmp_path: Path) -> None:
@@ -95,7 +96,17 @@ def test_fs_mcp_blocks_traversal_symlinks_null_bytes_and_draft_escapes(
 
     async def _run() -> None:
         with h.session(task="fs guard layer") as s:
-            for bad_path in ("../../.env", "bad\x00path.txt"):
+            for bad_path in (
+                "../../.env",
+                r"..\..\Windows\win.ini",
+                r"C:\Windows\win.ini",
+                "C:/Windows/win.ini",
+                "C:secret.txt",
+                r"\\server\share\file.txt",
+                "//server/share/file.txt",
+                r"\etc\passwd",
+                "bad\x00path.txt",
+            ):
                 res = await s.execute(
                     ToolCall(call_id="b1", tool="read_file", args={"path": bad_path})
                 )
@@ -156,3 +167,28 @@ def test_fs_mcp_blocks_traversal_symlinks_null_bytes_and_draft_escapes(
             assert (ws / "drafts" / "report.md").read_text(encoding="utf-8") == "summary"
 
     anyio.run(_run)
+
+
+def test_resolve_workspace_path_blocks_cross_platform_traversals_and_prefixes(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+
+    for bad_path in (
+        r"..\..\Windows\win.ini",
+        r"sub\..\..\secret.txt",
+        r"C:\Windows\win.ini",
+        "C:/Windows/win.ini",
+        "c:relative.txt",
+        r"\\server\share\secret.txt",
+        "//server/share/secret.txt",
+        r"\Windows\System32\drivers\etc\hosts",
+        "/etc/passwd",
+        "bad\x00file.txt",
+    ):
+        with pytest.raises(ValueError):
+            resolve_workspace_path(ws, bad_path)
+
+    expected = (ws / "drafts" / "summary.md").resolve()
+    assert resolve_workspace_path(ws, r"drafts\summary.md") == expected

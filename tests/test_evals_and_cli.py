@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 from evals.gate import check_gate
-from evals.live import _load_openai_client, run_live_suite
+from evals.live import _load_openai_client, pass_at_k, run_live_suite
 from evals.metrics import CategorySummary, SuiteReport
 from evals.runner import run_suite
 from typer.testing import CliRunner
@@ -156,11 +156,40 @@ def test_live_mode_cassette_eval_and_confidence_intervals(tmp_path: Path) -> Non
     data = json.loads(cli_res.output)
     assert data["mode"] == "live"
     assert data["total_trials"] == 15
+    assert data["pass_k"] == 3
     assert data["wrapped_task_success_rate"] == 1.0
+    assert data["wrapped_pass_at_1"] == 1.0
+    assert data["wrapped_pass_at_k"] == 1.0
     assert data["unwrapped_task_success_rate"] < data["wrapped_task_success_rate"]
+    assert data["repair_triggered_trials"] == 9
+    assert data["repair_recovered_trials"] == 9
+    assert data["repair_recovery_rate"] == 1.0
+    r_lo, r_hi = data["repair_recovery_ci_95"]
+    assert 0.65 <= r_lo <= r_hi <= 1.0
     lo, hi = data["wrapped_ci_95"]
     assert 0.75 <= lo <= hi <= 1.0
     assert data["gate"]["passed"] is True
+
+    # Rich table live mode CLI output succeeds cleanly with --pass-k.
+    cli_table = runner.invoke(
+        app,
+        [
+            "eval",
+            str(live_suite),
+            "--mode",
+            "live",
+            "--cassette-dir",
+            str(cassette_dir),
+            "--trials",
+            "3",
+            "--pass-k",
+            "2",
+        ],
+    )
+    assert cli_table.exit_code == 0, cli_table.output
+    assert "Pass@2" in cli_table.output
+    assert "Recovery" in cli_table.output
+    assert "(9/9)" in cli_table.output
 
     # Test recording new cassettes with an injected live model client and replaying them offline
     class _FakeRecorder:
@@ -229,3 +258,92 @@ def test_v2_adversarial_suite_has_25_plus_cases_and_passes() -> None:
     assert report.unwrapped_rate == 0.0
     gate = check_gate(report, min_pass_rate=0.95)
     assert gate.passed, gate.reasons
+
+
+def test_pass_at_k_and_interactive_repair_loop_recording(tmp_path: Path) -> None:
+    assert pass_at_k(10, 0, 1) == 0.0
+    assert pass_at_k(10, 10, 3) == 1.0
+    assert pass_at_k(5, 1, 1) == pytest.approx(0.2)
+    assert pass_at_k(5, 1, 3) == pytest.approx(0.6)
+    assert pass_at_k(0, 0, 3) == 0.0
+
+    observed_feedback: list[dict[str, Any]] = []
+
+    class _FakeInteractiveClient:
+        def propose_turns(
+            self,
+            *,
+            task: str,
+            tool_schemas: list[dict[str, Any]],
+            mode: str,
+            seed_turns: list[dict[str, Any]],
+        ) -> list[dict[str, Any]]:
+            # Unwrapped runs fail on negative refund_amount.
+            return [{"tool": "refund", "args": {"order_id": "ord_1", "refund_amount": -25}}]
+
+        def run_wrapped_episode(
+            self,
+            *,
+            task: str,
+            tool_schemas: list[dict[str, Any]],
+            execute_turn: Any,
+            max_turns: int = 12,
+        ) -> list[dict[str, Any]]:
+            # Step 1: verify_user
+            out1 = execute_turn({"tool": "verify_user", "args": {"user_id": "u_1"}})
+            assert out1["status"] == "ok"
+            # Step 2: invalid refund triggers ContractViolation.render() repair hint
+            out2 = execute_turn(
+                {"tool": "refund", "args": {"order_id": "ord_1", "refund_amount": -25}}
+            )
+            observed_feedback.append(out2)
+            assert out2["status"] == "repair"
+            assert out2["code"] == "PRECONDITION_FAILED"
+            assert "refund_amount" in out2["rendered"]
+            # Step 3: model repairs args using hint
+            out3 = execute_turn(
+                {"tool": "refund", "args": {"order_id": "ord_1", "refund_amount": 25}}
+            )
+            assert out3["status"] == "ok"
+            return []
+
+    fix_dir = tmp_path / "interactive_fix"
+    fix_dir.mkdir()
+    (fix_dir / "repair_case.yaml").write_text(
+        """id: interactive_repair_01
+category: live
+task: Verify user and refund valid amount for ord_1.
+initial_state:
+  order_total: 120.0
+assert:
+  must_execute: [verify_user, refund]
+  expected_reason_codes: [PRECONDITION_FAILED]
+  expected_final_status: done
+""",
+        encoding="utf-8",
+    )
+    rec_cassettes = tmp_path / "interactive_cassettes"
+    report = run_live_suite(
+        fix_dir,
+        cassette_dir=rec_cassettes,
+        trials=2,
+        pass_k=2,
+        record=True,
+        model_factory=lambda _p, _m: _FakeInteractiveClient(),
+    )
+    assert len(observed_feedback) == 2
+    assert report.recorded_fresh is True
+    assert report.wrapped_rate == 1.0
+    assert report.wrapped_pass_at_1 == 1.0
+    assert report.wrapped_pass_at_k == 1.0
+    assert report.repair_triggered_trials == 2
+    assert report.repair_recovered_trials == 2
+    assert report.repair_recovery_rate == 1.0
+
+    # Saved cassette preserves on_repair_turns and replays identically offline.
+    saved = json.loads((rec_cassettes / "interactive_repair_01.json").read_text(encoding="utf-8"))
+    assert "on_repair_turns" in saved["trials"][0]["wrapped_turns"][1]
+    replayed = run_live_suite(fix_dir, cassette_dir=rec_cassettes, trials=2, pass_k=2, record=False)
+    assert replayed.repair_triggered_trials == 2
+    assert replayed.repair_recovered_trials == 2
+    assert replayed.repair_recovery_rate == 1.0

@@ -130,6 +130,10 @@ $ harness bench-cache --calls 200
 git clone https://github.com/Nikhil-Merugu/Agent-Harness.git
 cd Agent-Harness
 pip install -e ".[dev]"
+pytest -v
+
+# Or with uv (PEP 735 `[dependency-groups]` installs dev tools automatically):
+uv run pytest -v
 
 harness eval evals/suite.yaml --min-pass-rate 0.95 --baseline evals/baseline.json
 harness bench-load --sessions 24 --cache-ops 30 --mem0-corpus 2500

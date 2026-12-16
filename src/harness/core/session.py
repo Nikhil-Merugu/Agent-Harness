@@ -79,6 +79,7 @@ from harness.trace.events import (
     ModelProposed,
     RunFinished,
     RunStarted,
+    TaintDeclassified,
     ToolFinished,
     ToolStarted,
     TraceSpanCompleted,
@@ -106,6 +107,8 @@ _RESUMABLE_STATUSES = frozenset({
 
 _T = TypeVar("_T")
 if TYPE_CHECKING:
+    from harness.approvals.manager import ApprovalWorkflowManager
+    from harness.approvals.models import ApprovalCheckpoint, ApprovalDecision
     from harness.cache import CacheBackend
     from harness.config import Settings
     from harness.plugins.base import PluginRegistry
@@ -253,6 +256,8 @@ class Session:
         user_id: str | None = None,
         tainted: bool = False,
         taint_sources: Sequence[str] = (),
+        declassified_tools: Sequence[str] = (),
+        declassified_call_ids: Sequence[str] = (),
         mode: ExecutionMode | str = ExecutionMode.AUTONOMOUS,
         approved_call_id: str | None = None,
         parent_run_id: str | None = None,
@@ -312,6 +317,12 @@ class Session:
 
         self._is_tainted = bool(tainted)
         self._taint_sources: list[str] = list(dict.fromkeys(taint_sources))
+        self._declassified_tools: set[str] = {
+            _validate_identifier(t) for t in declassified_tools
+        }
+        self._declassified_call_ids: set[str] = {
+            _validate_identifier(cid) for cid in declassified_call_ids
+        }
         self._taint_all_reads = taint_all_reads
         self._halt_on_circuit_open = halt_on_circuit_open
         self._halt_on_tainted_write = halt_on_tainted_write
@@ -489,6 +500,8 @@ class Session:
 
         tainted = False if clear_taint else cp.is_tainted
         taint_sources = [] if clear_taint else list(cp.taint_sources)
+        declassified_tools = () if clear_taint else tuple(cp.declassified_tools)
+        declassified_call_ids = () if clear_taint else tuple(cp.declassified_call_ids)
 
         session = cls(
             registry,
@@ -519,6 +532,8 @@ class Session:
             metrics=metrics,
             tainted=tainted,
             taint_sources=taint_sources,
+            declassified_tools=declassified_tools,
+            declassified_call_ids=declassified_call_ids,
             mode=ExecutionMode(mode) if mode is not None else cp.mode,
             approved_call_id=approved_call_id,
             _start_seq=start_seq,
@@ -598,6 +613,8 @@ class Session:
         state_patch: dict[str, Any] | None = None,
         mode: ExecutionMode | str | None = None,
         approved_call_id: str | None = None,
+        approval_decision: ApprovalDecision | None = None,
+        declassify_scope: Literal["tool", "call", "session"] | None = None,
         _owns_sink: bool | None = None,
     ) -> Session:
         """Restore a HALTED_NEEDS_HUMAN or BUDGET_EXCEEDED run from a validated Checkpoint."""
@@ -642,6 +659,24 @@ class Session:
             approved_call_id=approved_call_id,
             _owns_sink=_owns_sink,
         )
+        if approval_decision is not None:
+            pending = cp.pending_call or {}
+            pending_tool = pending.get("tool")
+            pending_call_id = pending.get("call_id") or approved_call_id
+            resolved_scope = declassify_scope
+            if resolved_scope is None:
+                if pending_call_id and not pending_tool:
+                    resolved_scope = "call"
+                elif pending_tool:
+                    resolved_scope = "tool"
+                else:
+                    resolved_scope = "session"
+            session.declassify_taint(
+                approval_decision,
+                scope=resolved_scope,
+                allowed_tools=[str(pending_tool)] if pending_tool and resolved_scope == "tool" else (),
+                call_id=str(pending_call_id) if pending_call_id and resolved_scope == "call" else None,
+            )
         session._tracer.emit(
             GuardVerdict,
             step=session._steps,
@@ -835,6 +870,14 @@ class Session:
         return tuple(self._taint_sources)
 
     @property
+    def declassified_tools(self) -> frozenset[str]:
+        return frozenset(self._declassified_tools)
+
+    @property
+    def declassified_call_ids(self) -> frozenset[str]:
+        return frozenset(self._declassified_call_ids)
+
+    @property
     def breaker(self) -> CircuitBreaker:
         return self._breaker
 
@@ -1018,6 +1061,172 @@ class Session:
             pass
         if self._metrics is not None:
             self._metrics.record_taint_event()
+
+    def declassify_taint(
+        self,
+        decision: ApprovalDecision,
+        *,
+        checkpoint: ApprovalCheckpoint | None = None,
+        scope: Literal["tool", "call", "session"] | None = None,
+        allowed_tools: Sequence[str] = (),
+        call_id: str | None = None,
+        clear_all: bool = False,
+    ) -> TaintDeclassified:
+        """Apply a human `ApprovalDecision` to clear taint or grant scoped write clearance."""
+        if decision.decision not in ("approve", "edit"):
+            raise ValueError(
+                f"Cannot declassify taint with decision {decision.decision!r}; "
+                "expected 'approve' or 'edit'"
+            )
+        if decision.run_id and decision.run_id != self.run_id:
+            raise ValueError(
+                f"ApprovalDecision run_id {decision.run_id!r} does not match session {self.run_id!r}"
+            )
+        if checkpoint is not None:
+            if checkpoint.checkpoint_id != decision.checkpoint_id:
+                raise ValueError(
+                    f"ApprovalDecision checkpoint_id {decision.checkpoint_id!r} does not match "
+                    f"ApprovalCheckpoint {checkpoint.checkpoint_id!r}"
+                )
+            if checkpoint.run_id and checkpoint.run_id != self.run_id:
+                raise ValueError(
+                    f"ApprovalCheckpoint run_id {checkpoint.run_id!r} does not match "
+                    f"session {self.run_id!r}"
+                )
+        if clear_all and scope is not None and scope != "session":
+            raise ValueError(f"clear_all=True conflicts with scope={scope!r}")
+
+        resolved_scope: Literal["tool", "call", "session"]
+        if clear_all:
+            resolved_scope = "session"
+        elif scope is not None:
+            resolved_scope = scope
+        elif call_id is not None and not allowed_tools:
+            resolved_scope = "call"
+        elif allowed_tools:
+            resolved_scope = "tool"
+        elif checkpoint is not None and checkpoint.pending_action.call_id is not None:
+            resolved_scope = "call"
+        elif checkpoint is not None or (
+            self._pending_call is not None and "tool" in self._pending_call
+        ):
+            resolved_scope = "tool"
+        else:
+            resolved_scope = "session"
+
+        granted_tools: list[str] = []
+        granted_call_ids: list[str] = []
+        cleared_sources: list[str] = []
+
+        if resolved_scope == "tool":
+            raw_tools = list(dict.fromkeys(allowed_tools))
+            if not raw_tools:
+                if checkpoint is not None:
+                    raw_tools = [checkpoint.pending_action.tool]
+                elif self._pending_call is not None and self._pending_call.get("tool"):
+                    raw_tools = [str(self._pending_call["tool"])]
+                else:
+                    raise ValueError(
+                        "scope='tool' requires allowed_tools or a checkpoint/pending_call tool"
+                    )
+            granted_tools = [_validate_identifier(t) for t in raw_tools]
+            self._declassified_tools.update(granted_tools)
+        elif resolved_scope == "call":
+            resolved_call_id = call_id
+            if resolved_call_id is None and checkpoint is not None:
+                resolved_call_id = checkpoint.pending_action.call_id
+            if resolved_call_id is None and self._pending_call is not None:
+                resolved_call_id = self._pending_call.get("call_id")
+            if not resolved_call_id:
+                raise ValueError(
+                    "scope='call' requires call_id or a checkpoint/pending_call with call_id"
+                )
+            _validate_identifier(resolved_call_id)
+            granted_call_ids = [resolved_call_id]
+            self._declassified_call_ids.add(resolved_call_id)
+        else:
+            cleared_sources = list(self._taint_sources)
+            self._is_tainted = False
+            self._taint_sources = []
+            self._declassified_tools.clear()
+            self._declassified_call_ids.clear()
+
+        self._pending_call = None
+        declass_decision: Literal["approve", "edit"] = (
+            "approve" if decision.decision == "approve" else "edit"
+        )
+        event = self._tracer.emit(
+            TaintDeclassified,
+            step=self._steps,
+            checkpoint_id=decision.checkpoint_id,
+            decided_by=decision.decided_by,
+            decision=declass_decision,
+            scope=resolved_scope,
+            allowed_tools=granted_tools,
+            allowed_call_ids=granted_call_ids,
+            cleared_sources=cleared_sources,
+            comment=decision.comment,
+        )
+        with start_span(
+            "taint.declassified",
+            component="guards",
+            attributes={
+                "run_id": self.run_id,
+                "checkpoint_id": decision.checkpoint_id,
+                "scope": resolved_scope,
+                "decided_by": decision.decided_by,
+            },
+        ):
+            pass
+        return event
+
+    async def request_taint_declassification(
+        self,
+        approval_manager: ApprovalWorkflowManager,
+        *,
+        tool: str,
+        args: dict[str, Any] | None = None,
+        reason: str = "",
+        agent_id: str = "agent",
+        call_id: str | None = None,
+        scope: Literal["tool", "call", "session"] = "tool",
+        allowed_tools: Sequence[str] = (),
+        clear_all: bool = False,
+        deadline_ms: int | None = None,
+        escalation_target: str | None = None,
+        timeout_action: Literal["fail", "escalate"] = "escalate",
+    ) -> ApprovalDecision:
+        """Create an HITL approval checkpoint for a tainted write and apply declassification if approved."""
+        sources_desc = ", ".join(self._taint_sources) if self._taint_sources else "untrusted output"
+        effective_reason = reason or (
+            f"Approve tainted write '{tool}' (taint sources: {sources_desc})"
+        )
+        cp = await approval_manager.create_checkpoint(
+            agent_id=agent_id,
+            tool=tool,
+            args=dict(args or {}),
+            reason=effective_reason,
+            run_id=self.run_id,
+            call_id=call_id,
+            deadline_ms=deadline_ms,
+            escalation_target=escalation_target,
+            timeout_action=timeout_action,
+            metadata={
+                "taint_sources": list(self._taint_sources),
+                "declassify_scope": "session" if clear_all else scope,
+            },
+        )
+        decision = await approval_manager.wait_for_decision(cp)
+        if decision.decision in ("approve", "edit"):
+            self.declassify_taint(
+                decision,
+                checkpoint=cp,
+                scope="session" if clear_all else scope,
+                allowed_tools=allowed_tools,
+                call_id=call_id,
+                clear_all=clear_all,
+            )
+        return decision
 
     def _elapsed_ms(self) -> float:
         return self._prior_elapsed_ms + max(0.0, (self._monotonic() - self._start_monotonic) * 1000.0)
@@ -1442,6 +1651,8 @@ class Session:
             ctx,
             is_tainted=self._is_tainted,
             taint_sources=self.taint_sources,
+            declassified_tools=frozenset(self._declassified_tools),
+            declassified_call_ids=frozenset(self._declassified_call_ids),
         )
         self._emit_guard_verdict(
             step=step,
@@ -1487,6 +1698,11 @@ class Session:
                     error_type=taint_violation.code.value,
                 )
             if self._halt_on_tainted_write:
+                self._pending_call = {
+                    "call_id": call.call_id,
+                    "tool": call.tool,
+                    "args": dict(call.args),
+                }
                 return self._halt(
                     status=RunStatus.HALTED_NEEDS_HUMAN,
                     reason=taint_violation.code,
@@ -1494,6 +1710,17 @@ class Session:
                 )
             self._steps += 1
             return taint_violation
+
+        if (
+            self._is_tainted
+            and spec.side_effect is SideEffect.WRITE
+            and not spec.allow_when_tainted
+            and call.tool not in self._declassified_tools
+            and call.call_id is not None
+            and call.call_id in self._declassified_call_ids
+        ):
+            # Call-scoped taint waivers are single-use per call_id.
+            self._declassified_call_ids.discard(call.call_id)
 
         # 6. Budget & per-tool rate-limit guard.
         t_guard = self._monotonic()
@@ -2062,6 +2289,8 @@ class Session:
             budgets=self.budgets,
             is_tainted=self._is_tainted,
             taint_sources=list(self._taint_sources),
+            declassified_tools=sorted(self._declassified_tools),
+            declassified_call_ids=sorted(self._declassified_call_ids),
             cycle_counts=self._cycle_detector.snapshot(),
             breaker=self._breaker.snapshot(),
             next_seq=self._tracer.seq,

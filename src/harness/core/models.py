@@ -263,6 +263,8 @@ class Checkpoint(Frozen):
     budgets: Budgets
     is_tainted: StrictBool = False
     taint_sources: list[str] = Field(default_factory=list)
+    declassified_tools: list[Identifier] = Field(default_factory=list)
+    declassified_call_ids: list[Identifier] = Field(default_factory=list)
     cycle_counts: dict[str, NonNegativeInt] = Field(default_factory=dict)
     breaker: dict[str, dict[str, Any]] = Field(default_factory=dict)
     next_seq: NonNegativeInt = 0

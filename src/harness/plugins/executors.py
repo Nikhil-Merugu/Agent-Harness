@@ -7,6 +7,7 @@ import functools
 import importlib
 import inspect
 import json
+import multiprocessing
 import pickle
 import time
 from abc import ABC, abstractmethod
@@ -226,7 +227,10 @@ class ProcessPoolExecutorPlugin(ToolExecutorPlugin):
         if "fallback_to_thread" in cfg:
             self.fallback_to_thread = bool(cfg["fallback_to_thread"])
         if self._pool is None:
-            self._pool = concurrent.futures.ProcessPoolExecutor(max_workers=self.max_workers)
+            self._pool = concurrent.futures.ProcessPoolExecutor(
+                max_workers=self.max_workers,
+                mp_context=multiprocessing.get_context("spawn"),
+            )
 
     async def shutdown(self) -> None:
         if self._pool is not None:

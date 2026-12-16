@@ -1,10 +1,14 @@
 """Coroutine-waking HITL ApprovalWorkflowManager with deadline escalation & audit log."""
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import functools
+import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
@@ -36,6 +40,19 @@ def _run_coro_sync(fn: Callable[[], Awaitable[_T]]) -> _T:
             return pool.submit(asyncio.run, _runner()).result()
 
 
+@dataclass
+class _WaiterEntry:
+    event: anyio.Event
+    loop: asyncio.AbstractEventLoop | None = None
+
+
+def _current_asyncio_loop() -> asyncio.AbstractEventLoop | None:
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
 class ApprovalWorkflowManager:
     """Manages HITL checkpoint lifecycles, notifications, coroutine wakeups, & escalations."""
 
@@ -52,8 +69,25 @@ class ApprovalWorkflowManager:
             list(notifiers) if notifiers else [InAppNotifier()]
         )
         self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
-        self._waiters: dict[str, anyio.Event] = {}
+        self._lock = threading.Lock()
+        self._waiters: dict[str, _WaiterEntry] = {}
         self._decisions: dict[str, ApprovalDecision] = {}
+
+    @staticmethod
+    def _wake_waiter(entry: _WaiterEntry) -> None:
+        loop = entry.loop
+        if loop is not None:
+            if _current_asyncio_loop() is loop:
+                entry.event.set()
+                return
+            if not loop.is_closed():
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(entry.event.set)
+                return
+        try:
+            anyio.from_thread.run_sync(entry.event.set)
+        except RuntimeError:
+            entry.event.set()
 
     async def create_checkpoint(
         self,
@@ -95,7 +129,11 @@ class ApprovalWorkflowManager:
             metadata=dict(metadata or {}),
         )
         self.store.record_checkpoint(cp, status="pending")
-        self._waiters[cid] = anyio.Event()
+        with self._lock:
+            self._waiters[cid] = _WaiterEntry(
+                event=anyio.Event(),
+                loop=_current_asyncio_loop(),
+            )
         for notifier in self.notifiers:
             await notifier.notify(cp)
         return cp
@@ -108,18 +146,35 @@ class ApprovalWorkflowManager:
     ) -> ApprovalDecision:
         """Suspend awaiting `submit_decision()`, enforcing `deadline_ms` escalation/timeout."""
         cid = checkpoint.checkpoint_id
-        event = self._waiters.setdefault(cid, anyio.Event())
+        current_loop = _current_asyncio_loop()
+        with self._lock:
+            if cid in self._decisions:
+                self._waiters.pop(cid, None)
+                return self._decisions[cid]
+            entry = self._waiters.get(cid)
+            if (
+                entry is None
+                or (entry.loop is not None and entry.loop.is_closed())
+                or (current_loop is not None and entry.loop is not current_loop)
+            ):
+                entry = _WaiterEntry(event=anyio.Event(), loop=current_loop)
+                self._waiters[cid] = entry
+            event = entry.event
 
         if checkpoint.deadline_ms is None:
             await event.wait()
-            return self._decisions[cid]
+            with self._lock:
+                self._waiters.pop(cid, None)
+                return self._decisions[cid]
 
         timeout_s = max(0.001, checkpoint.deadline_ms / 1000.0)
         with anyio.move_on_after(timeout_s) as scope:
             await event.wait()
 
-        if not scope.cancelled_caught and cid in self._decisions:
-            return self._decisions[cid]
+        with self._lock:
+            if not scope.cancelled_caught and cid in self._decisions:
+                self._waiters.pop(cid, None)
+                return self._decisions[cid]
 
         # Deadline elapsed without decision
         if checkpoint.timeout_action == "escalate" and checkpoint.escalation_target:
@@ -142,10 +197,16 @@ class ApprovalWorkflowManager:
             if escalation_grace_ms is not None and escalation_grace_ms > 0:
                 with anyio.move_on_after(max(0.001, escalation_grace_ms / 1000.0)) as esc_scope:
                     await event.wait()
-                if not esc_scope.cancelled_caught and cid in self._decisions:
-                    return self._decisions[cid]
+                with self._lock:
+                    if not esc_scope.cancelled_caught and cid in self._decisions:
+                        self._waiters.pop(cid, None)
+                        return self._decisions[cid]
 
-            self._decisions[cid] = esc_record
+            with self._lock:
+                self._waiters.pop(cid, None)
+                if cid in self._decisions:
+                    return self._decisions[cid]
+                self._decisions[cid] = esc_record
             return esc_record
 
         timeout_record = ApprovalDecision(
@@ -159,8 +220,12 @@ class ApprovalWorkflowManager:
             original_args=dict(checkpoint.pending_action.args),
             resolved_args=dict(checkpoint.pending_action.args),
         )
+        with self._lock:
+            self._waiters.pop(cid, None)
+            if cid in self._decisions:
+                return self._decisions[cid]
+            self._decisions[cid] = timeout_record
         self.store.record_decision(timeout_record)
-        self._decisions[cid] = timeout_record
         return timeout_record
 
     async def request_approval(
@@ -240,11 +305,12 @@ class ApprovalWorkflowManager:
             resolved_args=resolved_args,
             selected_alternative_id=alternative_id,
         )
-        self._decisions[checkpoint_id] = rec
+        with self._lock:
+            self._decisions[checkpoint_id] = rec
+            entry = self._waiters.get(checkpoint_id)
         self.store.record_decision(rec)
-        waiter = self._waiters.get(checkpoint_id)
-        if waiter is not None:
-            waiter.set()
+        if entry is not None:
+            self._wake_waiter(entry)
         return rec
 
     def list_pending(self, *, agent_id: str | None = None) -> list[ApprovalCheckpoint]:
